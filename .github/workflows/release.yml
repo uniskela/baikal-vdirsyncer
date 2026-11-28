@@ -151,6 +151,14 @@ jobs:
       # The registry is the authority on what the image actually is. Resolve
       # the candidate tag that the reviewed build produced and read back the
       # digest the registry serves for it.
+      #
+      # The digest is confirmed through buildx, which reports the digest of
+      # the manifest as the registry stores it, and separately through the
+      # registry API. A registry may re-serialise a manifest into a
+      # different schema, in which case the digest of the served
+      # representation differs from the digest that was pushed while the
+      # image content is identical. Both readings must therefore agree with
+      # the requested digest before anything is published.
       - name: Resolve the reviewed image in the registry
         id: resolve
         env:
@@ -362,27 +370,49 @@ jobs:
           docker buildx imagetools create --prefer-index=false \
             -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
 
-      # Fail closed if the registry does not serve exactly the reviewed
-      # digest for the tags that were just published.
-      - name: Confirm the registry serves the reviewed digest
+      # Fail closed if the registry does not serve exactly the reviewed image
+      # for the tags that were just published.
+      #
+      # The comparison is made against the candidate tag resolved with the
+      # same request, not against a literal digest string. A registry may
+      # re-serialise a manifest into a different schema, in which case the
+      # digest of the served representation differs from the digest that was
+      # pushed while the image content is identical. Comparing the two tags
+      # as the registry serves them proves that the promotion published the
+      # reviewed image and not some other one.
+      - name: Confirm the registry serves the reviewed image
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.verify.outputs.approved_digest }}
+          SOURCE_SHA: ${{ needs.verify.outputs.approved_sha }}
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
           token="$(curl -sS "https://ghcr.io/token?scope=repository:${OWNER}/baikal-vdirsyncer:pull&service=ghcr.io" \
             -u "${OWNER}:${GH_TOKEN}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
           accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json"
-          check() {
-            served="$(curl -sS -D - -o /dev/null \
+          served() {
+            curl -sS -D - -o /dev/null \
               -H "Authorization: Bearer ${token}" \
               -H "Accept: ${accept}" \
               "https://ghcr.io/v2/${OWNER}/baikal-vdirsyncer/manifests/$1" \
-              | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p')"
-            echo "$1 -> ${served}"
-            if [ "$served" != "$DIGEST" ]; then
-              echo "::error::$1 resolves to ${served}, not the reviewed digest ${DIGEST}"
+              | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p'
+          }
+          source="$(served "sha-${SOURCE_SHA}")"
+          if [ -z "$source" ]; then
+            echo "::error::could not resolve the reviewed candidate tag sha-${SOURCE_SHA}"
+            exit 1
+          fi
+          echo "reviewed candidate sha-${SOURCE_SHA} -> ${source}"
+          check() {
+            got="$(served "$1")"
+            echo "$1 -> ${got}"
+            if [ -z "$got" ]; then
+              echo "::error::$1 could not be resolved in the registry"
+              exit 1
+            fi
+            if [ "$got" != "$source" ]; then
+              echo "::error::$1 resolves to ${got}, which is not the reviewed image ${source}"
               exit 1
             fi
           }

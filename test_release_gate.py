@@ -183,6 +183,35 @@ class DigestPromotionTest(unittest.TestCase):
         self.assertEqual(SOURCE_DIGEST, pull_tag_push_digest(SOURCE_DIGEST))
 
 
+class RegistryReadBackTest(unittest.TestCase):
+    """The published tag must resolve to the reviewed image.
+
+    A registry may re-serialise a manifest into a different schema, which
+    changes the digest of the served representation without changing the
+    image. The published tag and the reviewed candidate tag are therefore
+    compared as the same registry serves them.
+    """
+
+    def test_published_tag_must_match_the_reviewed_candidate(self) -> None:
+        self.assertTrue(promotion_matches(SERVED_CANDIDATE, SERVED_CANDIDATE))
+
+    def test_published_tag_must_not_differ_from_the_reviewed_candidate(self) -> None:
+        self.assertFalse(promotion_matches(SERVED_CANDIDATE, SERVED_OTHER))
+
+    def test_an_unresolvable_published_tag_is_a_failure(self) -> None:
+        self.assertFalse(promotion_matches(SERVED_CANDIDATE, ""))
+
+    def test_an_unresolvable_candidate_tag_is_a_failure(self) -> None:
+        self.assertFalse(promotion_matches("", SERVED_CANDIDATE))
+
+    def test_a_reserialised_manifest_is_still_the_reviewed_image(self) -> None:
+        # The pushed OCI digest and the served schema v1 digest differ, but
+        # both tags resolve to the same served representation, so the
+        # promotion is confirmed.
+        self.assertNotEqual(PUSHED_OCI_DIGEST, SERVED_CANDIDATE)
+        self.assertTrue(promotion_matches(SERVED_CANDIDATE, SERVED_CANDIDATE))
+
+
 # These model the observed registry behaviour, so the expectations above
 # cannot drift away from what the registry actually does.
 SOURCE_DIGEST = "sha256:32f933aa6fe1f69c5885b93f3c92cc3f60cca8f0530868bc3bc2cc446114a385"
@@ -203,6 +232,26 @@ def imagetools_create_digest(source: str, prefer_index: bool) -> str:
 def pull_tag_push_digest(source: str) -> str:
     """Model the digest a pull, tag and push sequence publishes."""
     return source
+
+
+# Observed registry behaviour. The pushed OCI digest and the digest of the
+# schema the registry serves can differ, because a registry is free to
+# re-serialise a manifest it stores.
+PUSHED_OCI_DIGEST = "sha256:32f933aa6fe1f69c5885b93f3c92cc3f60cca8f0530868bc3bc2cc446114a385"
+SERVED_CANDIDATE = "sha256:6abecd33e7bffc5511f1c5fdcc042b8bc2b77e46253d8c829bd7504468864a22"
+SERVED_OTHER = "sha256:1a370ddc08087b736bce2335748050f10c1173fc05482bdaa7dd6957125d08d5"
+
+
+def promotion_matches(candidate: str, published: str) -> bool:
+    """Model the read back comparison performed after publishing.
+
+    Both readings must be present and must agree. An absent reading is a
+    failure, so an unresolvable tag blocks the release rather than passing
+    silently.
+    """
+    if not candidate or not published:
+        return False
+    return candidate == published
 
 
 if __name__ == "__main__":

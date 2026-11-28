@@ -176,7 +176,32 @@ publishing:
 - The `release` environment does not enforce the `main` branch policy.
 - The registry does not serve the reviewed digest for the candidate tag.
 - The version tag already exists in the registry.
-- After publishing, a published tag does not resolve to the reviewed digest.
+- After publishing, a published tag does not resolve to the reviewed image.
+
+### A note on manifest digests
+
+The promotion pulls the reviewed image by digest and re-tags it, so the bytes
+published are the bytes that were built and audited. The registry is then
+queried for the published tag and for the reviewed candidate tag, and the two
+readings must agree.
+
+The comparison is made between two registry readings rather than against a
+literal digest string, because a registry may re-serialise a manifest into a
+different schema. When that happens the digest of the served representation
+differs from the digest that was pushed even though the image content is
+identical, and a comparison against the literal pushed digest would report a
+false failure. Comparing the two tags as the same registry serves them still
+proves that the promotion published the reviewed image rather than another
+one.
+
+Two further registry behaviours were confirmed against a live registry and are
+relevant to any change in this area:
+
+- `docker push image@sha256:...` fails with `cannot push a digest reference`.
+  The promotion pulls by digest and re-tags instead.
+- `docker buildx imagetools create` without `--prefer-index=false` wraps a
+  single platform image in a new manifest list and publishes a **different**
+  digest. `--prefer-index=false` is therefore required.
 
 ## Moving `latest`
 
