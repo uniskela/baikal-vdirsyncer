@@ -1,66 +1,94 @@
-name: icloud-phonebox
-x-image: &image
-  image: ${BRIDGE_IMAGE:-ghcr.io/uniskela/baikal-vdirsyncer:latest}
+name: baikal-vdirsyncer
+
+x-image: &image ghcr.io/uniskela/baikal-vdirsyncer:latest
+
 services:
+  setup:
+    image: *image
+    user: "0:0"
+    entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, setup]
+    restart: "no"
+    network_mode: none
+    healthcheck:
+      disable: true
+    environment:
+      TZ: Australia/Sydney
+    volumes:
+      - baikal_config:/config
+      - baikal_data:/data
+      - local_secrets:/local-secrets
+      - feed_secrets:/feed-secrets
+
   baikal:
-    <<: *image
+    image: *image
     restart: unless-stopped
-    ports:
-      - '127.0.0.1:8088:80'
+    depends_on:
+      setup:
+        condition: service_completed_successfully
     volumes:
       - baikal_config:/config
       - baikal_data:/data
     networks: [dav]
+
   sync:
-    <<: *image
-    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
-    command: ['loop']
-    user: '0:0'
+    image: *image
+    entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, sync]
+    user: "0:0"
     init: true
     restart: unless-stopped
-    depends_on: [baikal]
-    healthcheck:
-      disable: true
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      baikal:
+        condition: service_started
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
     environment:
-      SYNC_INTERVAL: '300'
-      PYTHONDONTWRITEBYTECODE: '1'
+      ICLOUD_USERNAME: ${ICLOUD_USERNAME:-}
+      ICLOUD_APP_PASSWORD: ${ICLOUD_APP_PASSWORD:-}
+      ICLOUD_CALENDARS: ${ICLOUD_CALENDARS:-}
+      SYNC_INTERVAL: "300"
+      PYTHONDONTWRITEBYTECODE: "1"
     volumes:
-      - ./config:/bridge-config:ro
-      - ./secrets/icloud-password:/run/bridge-secrets/icloud-password:ro
-      - ./secrets/baikal-password:/run/bridge-secrets/baikal-password:ro
+      - local_secrets:/local-secrets:ro
       - sync_state:/sync-state
       - feeds:/feeds
     networks: [dav]
+
   feed:
-    <<: *image
-    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
-    command: ['serve']
-    user: '0:0'
+    image: *image
+    entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, feed]
+    user: "0:0"
     init: true
     restart: unless-stopped
+    depends_on:
+      setup:
+        condition: service_completed_successfully
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
+    security_opt: [no-new-privileges:true]
     healthcheck:
       disable: true
-    environment:
-      PYTHONDONTWRITEBYTECODE: '1'
     ports:
-      - '${FEED_BIND:-127.0.0.1}:${FEED_PORT:-8090}:8090'
+      - "${FEED_BIND:-127.0.0.1}:8090:8090"
     volumes:
-      - ./secrets/feed-token:/run/bridge-secrets/feed-token:ro
+      - feed_secrets:/feed-secrets:ro
       - feeds:/feeds:ro
     networks: [feed_net]
+
 networks:
   dav: {}
   feed_net: {}
+
 volumes:
   baikal_config: {}
   baikal_data: {}
+  local_secrets: {}
+  feed_secrets: {}
   sync_state: {}
   feeds: {}

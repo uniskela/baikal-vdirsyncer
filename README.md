@@ -1,5 +1,37 @@
 # Baïkal + vdirsyncer — private iCloud calendar bridge
 
+## Quick start (experimental)
+
+No manual Baïkal wizard, local account, configuration files or calendar IDs are required. The default [compose.yaml](compose.yaml) uses the private GHCR image and automatically provisions a new dedicated Baïkal database and random local credentials. It has no published admin/DAV port.
+
+1. Generate an Apple app-specific password at https://account.apple.com/ (two-factor authentication required). Prefer a separate Apple account with view-only calendar shares.
+2. Authenticate your Docker host to GHCR (a classic PAT with read:packages and package access).
+3. Save compose.yaml and create a local .env (never commit it):
+
+```env
+ICLOUD_USERNAME=your-apple-email@example.com
+ICLOUD_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx
+ICLOUD_CALENDARS='["Personal"]'
+FEED_BIND=127.0.0.1
+```
+
+Use exact calendar display names, or deliberately set ICLOUD_CALENDARS=all to mirror all calendars accessible to this account. Start with a disposable calendar. Names must be unique. Docker administrators can inspect the sync container's environment, so keep this host trusted. Use the Docker host's reserved LAN IP for FEED_BIND only if needed and restrict network access; use internal HTTPS or an encrypted tunnel. Never expose publicly.
+
+```bash
+docker compose up -d
+docker compose logs --tail=50 setup sync
+docker compose exec feed cat /feed-secrets/feed-token
+```
+
+Open http://DOCKER_HOST:8090/ical/YOUR_TOKEN/index.json (use localhost for the default bind). It lists calendar names and filenames after the first successful sync. Add http://DOCKER_HOST:8090/ical/YOUR_TOKEN/FILENAME to PhoneBox. Treat the whole URL as a password.
+
+The sync worker discovers calendars, creates missing **local** collections, syncs one-way with read_only=true on Apple, and publishes read-only cached feeds every five minutes after each completed run. App-specific credentials are not Apple-side read-only; use a view-only shared account for stronger protection. On errors last good feeds can remain visible. Stop feed access before changing privacy selections; stale local Baïkal data/backups need separate removal. The automatic deployment uses separate volumes from the old manual deployment and does not migrate existing installations. This is new, experimental provisioning; live iCloud and PhoneBox integration still needs verification. Do not override deletion safeguards or use down -v unless deliberately deleting the entire local replica.
+
+## Advanced/manual installation
+
+The original manual deployment is retained as compose.manual.yaml. All commands in the manual instructions below assume you copy it to compose.yaml in a **separate** project directory. Do not mix the automatic and manual installations.
+
+
 **Experimental, not yet validated with live iCloud.** One Linux AMD64 image used in three Compose services: Baïkal, one-way vdirsyncer worker and a cached read-only ICS server. No public iCloud sharing is required. PhoneBox and other ICS consumers only receive the feed URL, not Apple credentials.
 
 ## 1. Deploy

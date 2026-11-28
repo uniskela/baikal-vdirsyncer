@@ -7,5 +7,5 @@ RUN apk add --no-cache python3 py3-pip ca-certificates \
     && /opt/bridge-venv/bin/pip install --no-cache-dir 'vdirsyncer==0.21.0' \
     && /opt/bridge-venv/bin/vdirsyncer --version \
     && apk del .python-build
-COPY bridge.py /opt/bridge/bridge.py
+COPY bridge.py easy.py /opt/bridge/
 # Retain upstream Baikal entrypoint for the baikal service.

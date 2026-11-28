@@ -1,0 +1,66 @@
+name: icloud-phonebox
+x-image: &image
+  image: ${BRIDGE_IMAGE:-ghcr.io/uniskela/baikal-vdirsyncer:latest}
+services:
+  baikal:
+    <<: *image
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8088:80'
+    volumes:
+      - baikal_config:/config
+      - baikal_data:/data
+    networks: [dav]
+  sync:
+    <<: *image
+    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
+    command: ['loop']
+    user: '0:0'
+    init: true
+    restart: unless-stopped
+    depends_on: [baikal]
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    environment:
+      SYNC_INTERVAL: '300'
+      PYTHONDONTWRITEBYTECODE: '1'
+    volumes:
+      - ./config:/bridge-config:ro
+      - ./secrets/icloud-password:/run/bridge-secrets/icloud-password:ro
+      - ./secrets/baikal-password:/run/bridge-secrets/baikal-password:ro
+      - sync_state:/sync-state
+      - feeds:/feeds
+    networks: [dav]
+  feed:
+    <<: *image
+    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
+    command: ['serve']
+    user: '0:0'
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    healthcheck:
+      disable: true
+    environment:
+      PYTHONDONTWRITEBYTECODE: '1'
+    ports:
+      - '${FEED_BIND:-127.0.0.1}:${FEED_PORT:-8090}:8090'
+    volumes:
+      - ./secrets/feed-token:/run/bridge-secrets/feed-token:ro
+      - feeds:/feeds:ro
+    networks: [feed_net]
+networks:
+  dav: {}
+  feed_net: {}
+volumes:
+  baikal_config: {}
+  baikal_data: {}
+  sync_state: {}
+  feeds: {}

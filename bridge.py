@@ -163,18 +163,18 @@ def serve():
         def do_GET(self):
             self.respond(True)
         def respond(self, body):
-            match = re.fullmatch(r'/ical/([A-Za-z0-9_-]{43})/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.ics', self.path)
+            match = re.fullmatch(r'/ical/([A-Za-z0-9_-]{43})/([A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ics|index\.json)', self.path)
             if not match or not hmac.compare_digest(match[1], token):
                 self.send_error(404)
                 return
-            path = FEEDS / (match[2] + '.ics')
+            path = FEEDS / match[2]
             try:
                 data = path.read_bytes()
             except FileNotFoundError:
                 self.send_error(404)
                 return
             self.send_response(200)
-            self.send_header('Content-Type', 'text/calendar; charset=utf-8')
+            self.send_header('Content-Type', 'application/json; charset=utf-8' if path.suffix == '.json' else 'text/calendar; charset=utf-8')
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'private, no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')

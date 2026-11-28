@@ -39,6 +39,9 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "$IMAGE:sha-$GITHUB_SHA" .
+      - name: Smoke-test automatic Baikal provisioning
+        run: |
+          docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$GITHUB_SHA" /opt/bridge/easy.py setup
       - name: Verify vdirsyncer
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/vdirsyncer \
