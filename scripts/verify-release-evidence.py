@@ -19,6 +19,7 @@ import json
 import pathlib
 import re
 import sys
+from typing import NoReturn
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -35,7 +36,7 @@ REQUIRED_STRINGS = (
 REQUIRED_OBJECTS = ("provenance", "sbom")
 
 
-def fail(message: str) -> "NoReturn":  # type: ignore[valid-type]
+def fail(message: str) -> NoReturn:
     print(f"::error::release evidence check failed: {message}")
     raise SystemExit(1)
 
