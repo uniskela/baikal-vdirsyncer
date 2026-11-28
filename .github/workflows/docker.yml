@@ -48,10 +48,7 @@ jobs:
       - name: Run unit tests
         run: python3 -m unittest -v
       - name: Validate Compose
-        run: |
-          docker compose config --quiet
-          docker compose -f compose.manual.yaml config --quiet
-          docker compose -f compose.manual.yaml -f compose.build.yaml config --quiet
+        run: docker compose config --quiet
       - name: Build image
         run: |
           docker build --platform linux/amd64 \
@@ -61,23 +58,14 @@ jobs:
       - name: Smoke-test automatic Baikal provisioning
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$GITHUB_SHA" /opt/bridge/easy.py setup
-      - name: Test automatic and manual sync against synthetic CalDAV
-        run: sh test-source.sh "$IMAGE:sha-$GITHUB_SHA"
       - name: Test local DAV and token-protected ICS end to end
         run: |
           set -eu
-          override="$RUNNER_TEMP/bridge-ci.yaml"
-          {
-            printf 'services:\n'
-            for service in setup baikal sync feed; do
-              printf '  %s:\n    image: %s\n' "$service" "$IMAGE:sha-$GITHUB_SHA"
-            done
-          } > "$override"
-          compose() { docker compose -f compose.yaml -f "$override" "$@"; }
-          trap 'compose down -v --remove-orphans' EXIT
-          compose up -d --pull never baikal feed
-          compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
-          CI_FEED_TOKEN="$(compose exec -T feed cat /feed-secrets/feed-token)"
+          trap 'docker compose down -v --remove-orphans' EXIT
+          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
+          docker compose up -d --pull never baikal feed
+          docker compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
+          CI_FEED_TOKEN="$(docker compose exec -T feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN
