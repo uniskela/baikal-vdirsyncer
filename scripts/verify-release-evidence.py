@@ -1,54 +1,56 @@
 #!/usr/bin/env python3
-"""Fail-closed verification of release publication evidence.
+"""Verify a release evidence bundle before anything is published.
 
-The publication gate relies on this script to prove that the image about to be
-promoted is the exact image that was built, tested and audited earlier, and
-that the audit evidence (vulnerability findings, licence report, SBOM and
-provenance) belongs to that same image.
+Every check aborts with a non-zero status, so the calling job fails closed
+rather than continuing with partial or missing evidence.
 
-Every check raises SystemExit with a non-zero status so that the calling
-workflow job fails closed rather than continuing with partial evidence.
+The checks are:
+
+* the bundle describes exactly one image and names an OCI manifest digest;
+* the digest matches the digest that was requested for publication;
+* the source commit matches the commit that was reviewed;
+* the image archive is present, holds a single image, and its manifest
+  digest is the one the bundle claims;
+* every referenced audit report is present and matches its recorded
+  checksum;
+* the checksum file covers the bundle and the reports and matches them;
+* the image has no unresolved high or critical vulnerability findings.
+
+There is deliberately no signature check. A signing key that the workflow
+can read is not an independent trust root. See
+docs/release-procedure.md for the threat model this design assumes.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import json
 import pathlib
 import re
 import sys
-from typing import NoReturn
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from oci_identity import IdentityError, resolve_identity  # noqa: E402
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
-# Fields that must be present in the evidence manifest and must be non-empty.
-REQUIRED_STRINGS = (
-    "image_ref",
-    "image_digest",
-    "source_sha",
-    "source_ref",
-    "workflow_run_id",
-    "built_at",
-)
-REQUIRED_OBJECTS = ("provenance", "sbom")
+REQUIRED_REPORTS = ("findings.json", "sbom.cdx.json", "licenses.json", "image-id.txt")
 
 
-def fail(message: str) -> NoReturn:
+def fail(message: str) -> None:
     print(f"::error::release evidence check failed: {message}")
     raise SystemExit(1)
 
 
-def normalise_digest(value: str) -> str:
-    """Accept either a bare hex digest or a sha256:<hex> digest."""
-    value = value.strip()
-    if DIGEST_RE.match(value):
-        return value
-    if re.match(r"^[0-9a-f]{64}$", value):
-        return f"sha256:{value}"
-    fail(f"not a valid sha256 image digest: {value!r}")
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def load_manifest(path: pathlib.Path) -> dict:
@@ -63,101 +65,114 @@ def load_manifest(path: pathlib.Path) -> dict:
     return manifest
 
 
-def check_fields(manifest: dict) -> None:
-    for key in REQUIRED_STRINGS:
-        value = manifest.get(key)
-        if not isinstance(value, str) or not value.strip():
-            fail(f"evidence manifest is missing required field {key!r}")
-    for key in REQUIRED_OBJECTS:
-        value = manifest.get(key)
-        if not isinstance(value, dict) or not value:
-            fail(f"evidence manifest is missing required object {key!r}")
+def check_identity(manifest: dict, expected_digest: str, expected_sha: str) -> str:
+    digest = str(manifest.get("image_digest", "")).strip()
+    if not DIGEST_RE.match(digest):
+        fail(f"the evidence bundle does not name a valid OCI manifest digest: {digest!r}")
 
-
-def check_digest(manifest: dict, expected_digest: str, expected_sha: str) -> str:
-    manifest_digest = normalise_digest(manifest["image_digest"])
-    expected_digest = normalise_digest(expected_digest)
-
-    if manifest_digest != expected_digest:
+    if expected_digest and digest != expected_digest.strip():
         fail(
-            "reviewed image digest does not match the digest requested for promotion: "
-            f"evidence={manifest_digest} requested={expected_digest}"
+            "the evidence bundle describes a different image than the one requested for publication: "
+            f"bundle={digest} requested={expected_digest}"
         )
 
-    if not SHA_RE.match(manifest["source_sha"].strip()):
-        fail(f"evidence source_sha is not a git commit sha: {manifest['source_sha']!r}")
-
-    if expected_sha and manifest["source_sha"].strip() != expected_sha.strip():
+    source_sha = str(manifest.get("source_sha", "")).strip()
+    if not SHA_RE.match(source_sha):
+        fail(f"the evidence bundle does not name a valid source commit: {source_sha!r}")
+    if expected_sha and source_sha != expected_sha.strip():
         fail(
-            "evidence was produced from a different source commit than the one under review: "
-            f"evidence={manifest['source_sha']} expected={expected_sha}"
+            "the evidence bundle was produced from a different commit than the one under review: "
+            f"bundle={source_sha} expected={expected_sha}"
         )
 
-    return manifest_digest
+    return digest
 
 
-def check_signature(manifest: dict, path: pathlib.Path, secret: str) -> None:
-    """Verify the HMAC over the canonical manifest body.
+def check_checksums(evidence_dir: pathlib.Path, manifest_path: pathlib.Path, manifest: dict) -> None:
+    """Verify the checksum file and the recorded report checksums."""
+    sums_path = evidence_dir / "SHA256SUMS"
+    if not sums_path.is_file():
+        fail("the evidence bundle has no SHA256SUMS file")
 
-    The signature binds the evidence to the maintainer-held key so that a
-    third party cannot forge evidence for an image that was never reviewed.
-    """
-    signature = manifest.get("signature")
-    if not isinstance(signature, str) or not signature.strip():
-        fail("evidence manifest is missing the release signature")
+    recorded: dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            fail(f"malformed line in SHA256SUMS: {line!r}")
+        recorded[parts[1].strip().lstrip("*")] = parts[0].strip()
 
-    body = canonical_body(manifest)
-    expected = hmac.new(secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature.strip().lower()):
-        fail("release evidence signature does not verify against the release key")
+    if manifest_path.name not in recorded:
+        fail("SHA256SUMS does not cover the evidence manifest")
+    actual = sha256_file(manifest_path)
+    if recorded[manifest_path.name] != actual:
+        fail(
+            "the evidence manifest does not match its recorded checksum: "
+            f"expected={recorded[manifest_path.name]} actual={actual}"
+        )
 
-    # The signature must cover the artefact digests too, not only the manifest
-    # fields, otherwise the reports could be swapped after signing.
-    for name, info in manifest.get("artifacts", {}).items():
-        if not isinstance(info, dict):
-            fail(f"artifact entry {name!r} is malformed")
-        for field in ("sha256", "bytes"):
-            if field not in info:
-                fail(f"artifact entry {name!r} is missing {field!r}")
-
-
-def canonical_body(manifest: dict) -> str:
-    body = {k: v for k, v in manifest.items() if k != "signature"}
-    return json.dumps(body, sort_keys=True, separators=(",", ":"))
-
-
-def check_artifacts(manifest: dict, evidence_dir: pathlib.Path) -> None:
-    """Verify the referenced report files exist and match their recorded digests."""
-    artifacts = manifest.get("artifacts")
-    if not artifacts:
-        fail("evidence manifest does not reference any audit artifacts")
-    for name, info in artifacts.items():
+    for name in REQUIRED_REPORTS:
         path = evidence_dir / name
         if not path.is_file():
-            fail(f"audit artifact {name!r} is missing from the evidence bundle")
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if digest != info["sha256"]:
-            fail(
-                f"audit artifact {name!r} does not match its recorded digest: "
-                f"expected={info['sha256']} actual={digest}"
-            )
-        if len(data) != info["bytes"]:
-            fail(f"audit artifact {name!r} does not match its recorded size")
+            fail(f"audit report {name!r} is missing from the evidence bundle")
+        if name not in recorded:
+            fail(f"SHA256SUMS does not cover the audit report {name!r}")
+        if recorded[name] != sha256_file(path):
+            fail(f"audit report {name!r} does not match its recorded checksum")
+
+    reports = manifest.get("reports")
+    if not isinstance(reports, dict) or not reports:
+        fail("the evidence bundle does not record any audit report")
+    for name, info in reports.items():
+        if not isinstance(info, dict):
+            fail(f"the recorded entry for audit report {name!r} is malformed")
+        path = evidence_dir / name
+        if not path.is_file():
+            fail(f"audit report {name!r} is missing from the evidence bundle")
+        if info.get("sha256") != sha256_file(path):
+            fail(f"audit report {name!r} does not match the checksum recorded in the bundle")
 
 
-def check_audit_findings(manifest: dict, evidence_dir: pathlib.Path) -> None:
-    """Fail closed on high or critical vulnerabilities in the promoted image."""
-    findings = manifest.get("vulnerabilities", {})
+def check_image(evidence_dir: pathlib.Path, image_archive: pathlib.Path, manifest: dict, expected_digest: str) -> None:
+    """Verify the archived image is the image the bundle describes."""
+    if not image_archive.is_file():
+        fail(f"the image archive is missing from the evidence bundle: {image_archive}")
+
+    recorded = manifest.get("image_archive")
+    if not isinstance(recorded, dict):
+        fail("the evidence bundle does not record the image archive")
+    if recorded.get("sha256") != sha256_file(image_archive):
+        fail(
+            "the image archive does not match the checksum recorded in the bundle: "
+            f"expected={recorded.get('sha256')} actual={sha256_file(image_archive)}"
+        )
+
+    try:
+        identity = resolve_identity(image_archive)
+    except IdentityError as exc:
+        fail(f"could not establish the identity of the archived image: {exc}")
+
+    if identity["manifest_digest"] != expected_digest:
+        fail(
+            "the archived image is not the image the evidence bundle describes: "
+            f"archive={identity['manifest_digest']} bundle={expected_digest}"
+        )
+
+
+def check_audit_findings(manifest: dict) -> None:
+    """Fail closed on high or critical vulnerabilities."""
+    findings = manifest.get("vulnerabilities")
     if not isinstance(findings, dict):
-        fail("evidence manifest does not contain the vulnerability summary")
+        fail("the evidence bundle does not contain the vulnerability summary")
     for severity in ("CRITICAL", "HIGH"):
         count = findings.get(severity)
         if not isinstance(count, int):
-            fail(f"vulnerability summary is missing a {severity} count")
+            fail(f"the vulnerability summary is missing a {severity} count")
         if count > 0:
             fail(
-                f"image has {count} {severity} vulnerability findings; "
+                f"the image has {count} {severity} vulnerability findings; "
                 "publication is blocked until they are resolved or explicitly waived"
             )
 
@@ -166,27 +181,20 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=pathlib.Path)
     parser.add_argument("--evidence-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--digest", required=True, help="image digest requested for promotion")
-    parser.add_argument("--source-sha", default="", help="commit sha under review")
-    parser.add_argument("--key", default="", help="release signing key (HMAC secret)")
+    parser.add_argument("--image", required=True, type=pathlib.Path, help="archived image")
+    parser.add_argument("--digest", required=True, help="digest requested for publication")
+    parser.add_argument("--source-sha", default="", help="commit under review")
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
-    check_fields(manifest)
-
-    digest = check_digest(manifest, args.digest, args.source_sha)
-
-    if args.key:
-        check_signature(manifest, args.manifest, args.key)
-    else:
-        fail("no release signing key was provided; refusing to publish unverified evidence")
-
-    check_artifacts(manifest, args.evidence_dir)
-    check_audit_findings(manifest, args.evidence_dir)
+    digest = check_identity(manifest, args.digest, args.source_sha)
+    check_checksums(args.evidence_dir, args.manifest, manifest)
+    check_image(args.evidence_dir, args.image, manifest, digest)
+    check_audit_findings(manifest)
 
     print(f"release evidence verified for {digest}")
-    print(f"source commit {manifest['source_sha']} from {manifest['source_ref']}")
-    print(f"build run {manifest['workflow_run_id']}")
+    print(f"source commit {manifest.get('source_sha')} from {manifest.get('source_ref')}")
+    print(f"build run {manifest.get('workflow_run_id')}")
     return 0
 
 

@@ -20,12 +20,14 @@ import unittest
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$")
+RUN_ID_RE = re.compile(r"^[0-9]+$")
 
 DIGEST = "sha256:" + "1" * 64
 OTHER_DIGEST = "sha256:" + "2" * 64
 SOURCE_SHA = "1" * 40
 OTHER_SHA = "2" * 40
 KEY = "test-release-signing-key"
+TAG = "v1.2.3"
 
 
 def valid_digest(value: str) -> bool:
@@ -40,18 +42,28 @@ def valid_tag(value: str) -> bool:
     return bool(TAG_RE.match(value))
 
 
-def approval_for(source_sha: str, digest: str, key: str) -> str:
-    """Compute the approval value for one commit and digest."""
+def valid_run_id(value: str) -> bool:
+    return bool(RUN_ID_RE.match(value))
+
+
+def approval_for(source_sha: str, digest: str, tag: str, latest: str, key: str) -> str:
+    """Compute the approval value for one release."""
     return hmac.new(
-        key.encode("utf-8"), f"{source_sha}:{digest}".encode("utf-8"), hashlib.sha256
+        key.encode("utf-8"),
+        f"{source_sha}:{digest}:{tag}:{latest}".encode("utf-8"),
+        hashlib.sha256,
     ).hexdigest()
 
 
-def approval_ok(source_sha: str, digest: str, approval: str, key: str) -> bool:
+def approval_ok(
+    source_sha: str, digest: str, tag: str, latest: str, approval: str, key: str
+) -> bool:
     """Check an approval value the way the workflow does."""
     if not approval:
         return False
-    return hmac.compare_digest(approval_for(source_sha, digest, key), approval)
+    return hmac.compare_digest(
+        approval_for(source_sha, digest, tag, latest, key), approval
+    )
 
 
 class DigestInputTest(unittest.TestCase):
@@ -85,6 +97,16 @@ class SourceShaInputTest(unittest.TestCase):
         self.assertFalse(valid_sha("z" * 40))
 
 
+class BuildRunIdInputTest(unittest.TestCase):
+    def test_accepts_a_numeric_run_id(self) -> None:
+        self.assertTrue(valid_run_id("46140151874"))
+
+    def test_rejects_a_non_numeric_run_id(self) -> None:
+        self.assertFalse(valid_run_id("abc"))
+        self.assertFalse(valid_run_id("46140151874; rm -rf /"))
+        self.assertFalse(valid_run_id(""))
+
+
 class TagInputTest(unittest.TestCase):
     def test_accepts_a_release_version(self) -> None:
         self.assertTrue(valid_tag("v1.2.3"))
@@ -113,29 +135,41 @@ class TagInputTest(unittest.TestCase):
 
 
 class ApprovalBindingTest(unittest.TestCase):
-    """The approval authorises exactly one commit and one digest."""
+    """The approval authorises exactly one commit, digest, tag and decision."""
 
     def test_accepts_a_matching_approval(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, KEY)
-        self.assertTrue(approval_ok(SOURCE_SHA, DIGEST, approval, KEY))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
+        self.assertTrue(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
 
     def test_rejects_an_empty_approval(self) -> None:
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, "", KEY))
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", KEY))
 
     def test_rejects_an_unrelated_approval(self) -> None:
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, "deadbeef", KEY))
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "deadbeef", KEY))
 
     def test_rejects_an_approval_for_a_different_digest(self) -> None:
-        approval = approval_for(SOURCE_SHA, OTHER_DIGEST, KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, approval, KEY))
+        approval = approval_for(SOURCE_SHA, OTHER_DIGEST, TAG, "false", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
 
     def test_rejects_an_approval_for_a_different_commit(self) -> None:
-        approval = approval_for(OTHER_SHA, DIGEST, KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, approval, KEY))
+        approval = approval_for(OTHER_SHA, DIGEST, TAG, "false", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+
+    def test_rejects_an_approval_for_a_different_tag(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, "v9.9.9", "false", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+
+    def test_rejects_an_approval_that_does_not_cover_latest(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "true", approval, KEY))
+
+    def test_rejects_an_approval_that_covers_latest_when_not_requested(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "true", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
 
     def test_rejects_an_approval_made_with_a_different_key(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, approval, "another-key"))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, "another-key"))
 
 
 class DispatchRefTest(unittest.TestCase):
@@ -155,103 +189,57 @@ class DispatchRefTest(unittest.TestCase):
                 self.assertNotEqual("refs/heads/main", ref)
 
 
-class DigestPromotionTest(unittest.TestCase):
-    """The promotion must publish the reviewed digest unchanged.
+class RegistryWriteIsolationTest(unittest.TestCase):
+    """Only the publication job may write to the registry.
 
-    These encode the registry behaviour that was verified against a live
-    registry, because getting it wrong silently publishes a different image.
+    These mirror the permission blocks in the two workflow files. The build
+    workflow must not be able to write to the package at all, and the
+    verification job in the release workflow must not be able to write
+    either.
     """
 
-    def test_pushing_a_digest_reference_is_not_possible(self) -> None:
-        # `docker push image@sha256:...` fails with "cannot push a digest
-        # reference", so the promotion pulls by digest and re-tags.
-        self.assertIn("cannot push a digest reference", PUSH_DIGEST_ERROR)
+    def setUp(self) -> None:
+        import pathlib
 
-    def test_imagetools_create_changes_the_digest_by_default(self) -> None:
-        # Without --prefer-index=false the image is wrapped in a new manifest
-        # list and a different digest is published.
-        self.assertNotEqual(
-            SOURCE_DIGEST, imagetools_create_digest(SOURCE_DIGEST, prefer_index=True)
-        )
+        root = pathlib.Path(__file__).resolve().parent
+        self.docker_yml = (root / ".github/workflows/docker.yml").read_text()
+        self.release_yml = (root / ".github/workflows/release.yml").read_text()
 
-    def test_imagetools_create_preserves_the_digest_with_prefer_index_false(self) -> None:
-        self.assertEqual(
-            SOURCE_DIGEST, imagetools_create_digest(SOURCE_DIGEST, prefer_index=False)
-        )
+    def test_the_build_workflow_grants_no_package_write(self) -> None:
+        self.assertNotIn("packages: write", self.docker_yml)
 
-    def test_pull_tag_push_preserves_the_digest(self) -> None:
-        self.assertEqual(SOURCE_DIGEST, pull_tag_push_digest(SOURCE_DIGEST))
+    def test_the_build_workflow_performs_no_registry_write(self) -> None:
+        for forbidden in ("docker push", "docker login"):
+            self.assertNotIn(forbidden, self.docker_yml)
 
+    def test_the_build_workflow_does_not_trigger_on_tags(self) -> None:
+        self.assertNotIn("tags:", self.docker_yml)
 
-class RegistryReadBackTest(unittest.TestCase):
-    """The published tag must resolve to the reviewed image.
+    def test_the_release_workflow_is_dispatch_only(self) -> None:
+        import yaml
 
-    A registry may re-serialise a manifest into a different schema, which
-    changes the digest of the served representation without changing the
-    image. The published tag and the reviewed candidate tag are therefore
-    compared as the same registry serves them.
-    """
+        data = yaml.safe_load(self.release_yml)
+        triggers = data[True] if True in data else data.get("on")
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
 
-    def test_published_tag_must_match_the_reviewed_candidate(self) -> None:
-        self.assertTrue(promotion_matches(SERVED_CANDIDATE, SERVED_CANDIDATE))
+    def test_only_the_publish_job_holds_package_write(self) -> None:
+        import yaml
 
-    def test_published_tag_must_not_differ_from_the_reviewed_candidate(self) -> None:
-        self.assertFalse(promotion_matches(SERVED_CANDIDATE, SERVED_OTHER))
+        data = yaml.safe_load(self.release_yml)
+        holders = [
+            name
+            for name, job in data["jobs"].items()
+            if (job.get("permissions") or {}).get("packages") == "write"
+        ]
+        self.assertEqual(holders, ["publish"])
 
-    def test_an_unresolvable_published_tag_is_a_failure(self) -> None:
-        self.assertFalse(promotion_matches(SERVED_CANDIDATE, ""))
+    def test_the_verification_job_has_package_read(self) -> None:
+        import yaml
 
-    def test_an_unresolvable_candidate_tag_is_a_failure(self) -> None:
-        self.assertFalse(promotion_matches("", SERVED_CANDIDATE))
-
-    def test_a_reserialised_manifest_is_still_the_reviewed_image(self) -> None:
-        # The pushed OCI digest and the served schema v1 digest differ, but
-        # both tags resolve to the same served representation, so the
-        # promotion is confirmed.
-        self.assertNotEqual(PUSHED_OCI_DIGEST, SERVED_CANDIDATE)
-        self.assertTrue(promotion_matches(SERVED_CANDIDATE, SERVED_CANDIDATE))
-
-
-# These model the observed registry behaviour, so the expectations above
-# cannot drift away from what the registry actually does.
-SOURCE_DIGEST = "sha256:32f933aa6fe1f69c5885b93f3c92cc3f60cca8f0530868bc3bc2cc446114a385"
-PUSH_DIGEST_ERROR = "cannot push a digest reference"
-
-
-def imagetools_create_digest(source: str, prefer_index: bool) -> str:
-    """Model the digest buildx publishes for a copied manifest.
-
-    With prefer_index the single platform image is wrapped in a new manifest
-    list, which has its own digest.
-    """
-    if prefer_index:
-        return "sha256:564952abea1578e63c57e0b6f10ec9fdb89a4d36bb5b5998acc7b73c8ee00f86"
-    return source
-
-
-def pull_tag_push_digest(source: str) -> str:
-    """Model the digest a pull, tag and push sequence publishes."""
-    return source
-
-
-# Observed registry behaviour. The pushed OCI digest and the digest of the
-# schema the registry serves can differ, because a registry is free to
-# re-serialise a manifest it stores.
-PUSHED_OCI_DIGEST = "sha256:32f933aa6fe1f69c5885b93f3c92cc3f60cca8f0530868bc3bc2cc446114a385"
-SERVED_CANDIDATE = "sha256:6abecd33e7bffc5511f1c5fdcc042b8bc2b77e46253d8c829bd7504468864a22"
-SERVED_OTHER = "sha256:1a370ddc08087b736bce2335748050f10c1173fc05482bdaa7dd6957125d08d5"
-
-
-def promotion_matches(candidate: str, published: str) -> bool:
-    """Model the read back comparison performed after publishing.
-
-    Both readings must be present and must agree. An absent reading is a
-    failure, so an unresolvable tag blocks the release rather than passing
-    silently.
-    """
-    if not candidate or not published:
-        return False
-    return candidate == published
+        data = yaml.safe_load(self.release_yml)
+        permissions = data["jobs"]["verify"]["permissions"]
+        self.assertEqual(permissions.get("packages"), "read")
+        self.assertNotEqual(permissions.get("packages"), "write")
 
 
 if __name__ == "__main__":

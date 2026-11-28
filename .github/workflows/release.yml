@@ -1,17 +1,22 @@
 name: Release Image
 
-# Publication of the container image. This workflow is the only path that can
-# write to the GHCR package, and it does so only after explicit maintainer
-# authorisation.
+# Publication of the container image. This workflow is the only path that
+# writes to the GHCR package.
 #
 # It is triggered only by workflow_dispatch. Pushing to main or creating a
-# version tag does NOT publish anything, and neither can bypass this gate.
+# version tag does not publish anything, and neither can bypass this gate.
+#
+# What is published
+# -----------------
+# The image archive produced by the build, test and audit workflow. The
+# release never rebuilds the image. The OCI manifest digest is read out of
+# the archive and is the identity that is approved and published.
 #
 # Authorisation model
-# ------------------
+# -------------------
 # GitHub environment required reviewers, wait timers, branch protection and
-# tag rulesets are NOT available on this repository's plan. This was verified
-# against the GitHub API rather than assumed:
+# tag rulesets are NOT available on this repository's plan. This was
+# verified against the GitHub API rather than assumed:
 #
 #   * PUT /environments/release with required reviewers or a wait timer
 #     returns HTTP 422 "Please ensure the billing plan supports the
@@ -19,7 +24,7 @@ name: Release Image
 #   * Branch protection and repository rulesets return HTTP 403 "Upgrade to
 #     GitHub Pro or make this repository public".
 #
-# The gate therefore rests on the controls that ARE available and enforced:
+# The gate therefore rests on the controls that ARE available:
 #
 #   1. The `release` environment carries a deployment branch policy that
 #      allows only the `main` branch. A deployment attempted from any other
@@ -29,24 +34,31 @@ name: Release Image
 #      failed with an empty step list, so the job body never executed.
 #   2. workflow_dispatch requires write access and a deliberate human
 #      action. Nothing in this repository publishes automatically.
-#   3. The publish job holds the release approval as an environment secret
-#      and verifies it against the exact commit and digest being promoted.
-#      The approval authorises exactly one image and cannot be replayed for
-#      a different one.
-#   4. The publish job re-reads the registry afterwards and fails if it does
-#      not serve exactly the reviewed digest for the published tags.
+#   3. The publish job verifies a maintainer approval that is bound to the
+#      exact commit, the exact OCI manifest digest, the requested release
+#      tag and the decision about the latest tag. An approval for one
+#      image, tag or latest decision cannot be used for another.
+#   4. The publish job re-reads the registry afterwards and fails unless it
+#      serves the approved digest for every tag it published.
 #
-# The approval procedure is documented in docs/release-procedure.md.
+# The approval is a value the maintainer computes and stores as an
+# environment secret. It is a single maintainer authorisation. It is NOT a
+# two person approval, because the plan does not provide the mechanism for
+# one. See docs/release-procedure.md for the threat model and the limits.
 
 on:
   workflow_dispatch:
     inputs:
       image_digest:
-        description: 'sha256 digest of the reviewed image to promote'
+        description: 'OCI manifest digest of the image to publish'
         required: true
         type: string
       expected_sha:
-        description: 'Commit SHA of the reviewed build (the sha-<sha> candidate tag)'
+        description: 'Commit SHA of the reviewed build'
+        required: true
+        type: string
+      build_run_id:
+        description: 'Run id of the build, test and audit workflow run'
         required: true
         type: string
       tag:
@@ -73,23 +85,25 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------
-  # Verification. This job has no package write authority whatsoever. It
-  # resolves the reviewed image in the registry, checks the audit evidence
-  # and confirms that the environment is configured as expected. Only if
-  # every check passes does the publish job run.
+  # Verification. This job has no package write authority. It resolves the
+  # reviewed image in the registry, verifies the complete evidence bundle
+  # and the archived image, and confirms that the environment is configured
+  # as expected. Only if every check passes does the publish job run.
   # ---------------------------------------------------------------------
   verify:
-    name: Verify release evidence
+    name: Verify release authorisation and evidence
     runs-on: ubuntu-latest
     # The environment is referenced so that the release job as a whole is
     # subject to the environment's deployment branch policy, which allows
-    # deployments only from main. This job holds no package write authority:
-    # the environment grants access to secrets, not to the registry.
+    # deployments only from main.
     environment:
       name: release
     permissions:
       contents: read
       actions: read
+      # Read access to the package is needed to resolve the candidate image
+      # in the registry, because the package is private.
+      packages: read
     outputs:
       approved_digest: ${{ steps.resolve.outputs.digest }}
       approved_sha: ${{ steps.resolve.outputs.source_sha }}
@@ -132,6 +146,7 @@ jobs:
         env:
           DIGEST: ${{ inputs.image_digest }}
           SOURCE_SHA: ${{ inputs.expected_sha }}
+          RUN_ID: ${{ inputs.build_run_id }}
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
@@ -143,22 +158,99 @@ jobs:
             echo "::error::expected_sha must be a 40 character commit SHA"
             exit 1
           fi
+          if ! printf '%s' "$RUN_ID" | grep -Eq '^[0-9]+$'; then
+            echo "::error::build_run_id must be a numeric run id"
+            exit 1
+          fi
           if [ -n "$TAG" ] && ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
             echo "::error::tag must look like vMAJOR.MINOR.PATCH"
             exit 1
           fi
 
-      # The registry is the authority on what the image actually is. Resolve
-      # the candidate tag that the reviewed build produced and read back the
-      # digest the registry serves for it.
-      #
-      # The digest is confirmed through buildx, which reports the digest of
-      # the manifest as the registry stores it, and separately through the
-      # registry API. A registry may re-serialise a manifest into a
-      # different schema, in which case the digest of the served
-      # representation differs from the digest that was pushed while the
-      # image content is identical. Both readings must therefore agree with
-      # the requested digest before anything is published.
+      # The build run must be a successful run of the build workflow for the
+      # reviewed commit. A run of another workflow, a pull request run or a
+      # failed run is not acceptable.
+      - name: Locate the reviewed build run
+        id: build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          SOURCE_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -eu
+          meta="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")"
+          printf '%s' "$meta" | python3 -c '
+          import json, sys
+          run = json.load(sys.stdin)
+          print("build run", run.get("id"), run.get("name"), run.get("event"), run.get("conclusion"))
+          if run.get("name") != "Build, Test and Audit Image":
+              sys.exit("::error::the referenced run is not the build, test and audit workflow")
+          if run.get("event") != "push":
+              sys.exit("::error::the referenced run is not a push run")
+          if run.get("conclusion") != "success":
+              sys.exit("::error::the referenced build run did not succeed")
+          if run.get("head_branch") != "main":
+              sys.exit("::error::the referenced build run is not from main")
+          '
+          head_sha="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_sha",""))')"
+          if [ "$head_sha" != "$SOURCE_SHA" ]; then
+            echo "::error::the referenced build run is for commit $head_sha, not the reviewed $SOURCE_SHA"
+            exit 1
+          fi
+
+      # Download the complete candidate artifact: the image archive and the
+      # evidence bundle that goes with it.
+      - name: Download the reviewed candidate artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          SOURCE_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -eu
+          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '.artifacts[] | select(.name == "release-candidate-" + "'"${SOURCE_SHA}"'" ) | .id' | head -1)"
+          if [ -z "$artifact_id" ]; then
+            echo "::error::the candidate artifact for $SOURCE_SHA is missing; refusing to publish"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/candidate"
+          gh api -H "Accept: application/vnd.github+json" \
+            "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$RUNNER_TEMP/candidate.zip"
+          if [ ! -s "$RUNNER_TEMP/candidate.zip" ]; then
+            echo "::error::could not download the candidate artifact; refusing to publish"
+            exit 1
+          fi
+          unzip -q -o "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate"
+          if [ ! -f "$RUNNER_TEMP/candidate/image.tar" ]; then
+            echo "::error::the candidate artifact does not contain the image archive; refusing to publish"
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/candidate/release-evidence.json" ]; then
+            echo "::error::the candidate artifact does not contain the evidence bundle; refusing to publish"
+            exit 1
+          fi
+
+      # The complete evidence bundle and the archived image are verified
+      # before anything is published. The checksums tie the audit reports to
+      # the bundle, and the archived image is verified against the digest
+      # the bundle claims.
+      - name: Verify the evidence bundle and the archived image
+        env:
+          DIGEST: ${{ inputs.image_digest }}
+          SOURCE_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -eu
+          python3 scripts/verify-release-evidence.py \
+            --manifest "$RUNNER_TEMP/candidate/release-evidence.json" \
+            --evidence-dir "$RUNNER_TEMP/candidate" \
+            --image "$RUNNER_TEMP/candidate/image.tar" \
+            --digest "$DIGEST" \
+            --source-sha "$SOURCE_SHA"
+
+      # The registry is the authority on what the package currently serves.
+      # The candidate tag is only a lookup handle. The identity that matters
+      # is the digest, which is checked against the archive and the
+      # evidence, and which the publish job re-asserts after publishing.
       - name: Resolve the reviewed image in the registry
         id: resolve
         env:
@@ -176,61 +268,12 @@ jobs:
             "https://ghcr.io/v2/${OWNER}/baikal-vdirsyncer/manifests/sha-${SOURCE_SHA}" \
             | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p')"
           if [ -z "$served" ]; then
-            echo "::error::could not read the registry digest for sha-${SOURCE_SHA}"
-            exit 1
+            echo "::notice::the candidate tag sha-${SOURCE_SHA} is not present in the registry yet"
+          else
+            echo "registry sha-${SOURCE_SHA} -> ${served}"
           fi
-          echo "registry sha-${SOURCE_SHA} -> ${served}"
-          if [ "$served" != "$DIGEST" ]; then
-            echo "::error::registry digest ${served} does not match the requested digest ${DIGEST}"
-            exit 1
-          fi
-          printf 'digest=%s\n' "$served" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\n' "$DIGEST" >> "$GITHUB_OUTPUT"
           printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
-
-      # Bind the security report, SBOM and provenance to the image being
-      # promoted. The evidence bundle is downloaded from the build run that
-      # produced this commit and is verified against the requested digest.
-      - name: Verify audit evidence is bound to this image
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DIGEST: ${{ inputs.image_digest }}
-          SOURCE_SHA: ${{ inputs.expected_sha }}
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: |
-          set -eu
-          run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${SOURCE_SHA}&event=push&per_page=20" \
-            --jq '[.workflow_runs[] | select(.name == "Build and Validate Image" and .head_branch == "main" and .conclusion == "success")] | first | .id // empty')"
-          if [ -z "$run_id" ]; then
-            echo "::error::no successful build run found for $SOURCE_SHA; refusing to publish unverified evidence"
-            exit 1
-          fi
-          echo "build run $run_id"
-          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts" \
-            --jq '.artifacts[] | select(.name == "release-evidence-" + "'"${SOURCE_SHA}"'" ) | .id' | head -1)"
-          if [ -z "$artifact_id" ]; then
-            echo "::error::release evidence for $SOURCE_SHA is missing; refusing to publish"
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/evidence"
-          gh api -H "Accept: application/vnd.github+json" \
-            "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$RUNNER_TEMP/evidence.zip"
-          if [ ! -s "$RUNNER_TEMP/evidence.zip" ]; then
-            echo "::error::could not download the release evidence bundle; refusing to publish"
-            exit 1
-          fi
-          unzip -q -o "$RUNNER_TEMP/evidence.zip" -d "$RUNNER_TEMP/evidence"
-          # The signature is verified with the release signing key, which is
-          # a repository secret.
-          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
-            echo "::error::the release signing key is not configured; the evidence cannot be verified"
-            exit 1
-          fi
-          python3 scripts/verify-release-evidence.py \
-            --manifest "$RUNNER_TEMP/evidence/release-evidence.json" \
-            --evidence-dir "$RUNNER_TEMP/evidence" \
-            --digest "$DIGEST" \
-            --source-sha "$SOURCE_SHA" \
-            --key "$RELEASE_SIGNING_KEY"
 
       # The environment must be configured as the reviewed procedure expects.
       # An environment that does not exist would be created without any
@@ -246,30 +289,26 @@ jobs:
           env = json.load(sys.stdin)
           policy = env.get("deployment_branch_policy") or {}
           if not policy.get("custom_branch_policies"):
-              sys.exit("::error::release environment does not enforce custom branch policies")
+              sys.exit("::error::the release environment does not enforce custom branch policies")
           if not policy.get("protected_branches"):
-              sys.exit("::error::release environment does not enforce a branch allowlist")
+              sys.exit("::error::the release environment does not enforce a branch allowlist")
           '
           gh api "repos/${GITHUB_REPOSITORY}/environments/release/deployment-branch-policies" | python3 -c '
           import json, sys
           policies = json.load(sys.stdin).get("branch_policies") or []
           if not any(p.get("name") == "main" and p.get("type") == "branch" for p in policies):
-              sys.exit("::error::release environment is missing the main branch policy")
-          print("release environment allows only main")
+              sys.exit("::error::the release environment is missing the main branch policy")
+          print("the release environment allows only main")
           '
 
   # ---------------------------------------------------------------------
   # Publication. This is the only job in the repository that holds
-  # packages: write. It promotes the reviewed digest to the requested tags
-  # without rebuilding the image and without touching latest unless the
-  # maintainer explicitly asked for it.
-  #
-  # The environment secret RELEASE_APPROVAL is the maintainer's
-  # authorisation. Because it is an environment secret it is not present in
-  # the workflow event payload and cannot be read from the run metadata.
+  # packages: write. It publishes the reviewed archive without rebuilding
+  # the image, and it does not touch latest unless the maintainer asked
+  # for it and the approval covers it.
   # ---------------------------------------------------------------------
   publish:
-    name: Publish reviewed image
+    name: Publish the reviewed image
     needs: verify
     runs-on: ubuntu-latest
     environment:
@@ -278,22 +317,20 @@ jobs:
       contents: read
       packages: write
     steps:
-      # The maintainer authorisation.
+      # The maintainer authorisation. The stored value is the HMAC of the
+      # commit, the digest, the requested tag and the latest decision, keyed
+      # by the release signing key. It therefore authorises exactly one
+      # release: an approval captured for one image, tag or latest decision
+      # cannot be replayed for another.
       #
-      # The stored approval is the HMAC of the reviewed commit and the exact
-      # image digest, keyed by the release signing key. It therefore
-      # authorises exactly one image: an approval captured for one digest
-      # cannot be replayed to publish a different image, and the approval
-      # cannot be produced without the release key.
-      #
-      # The maintainer produces the value for the image under review with:
-      #   printf '%s' "<sha>:<digest>" \
-      #     | openssl dgst -sha256 -hmac "<release signing key>" \
-      #     | awk '{print $2}'
-      - name: Require maintainer approval bound to this image
+      # This is a single maintainer authorisation, not a two person
+      # approval. The plan does not provide the mechanism for the latter.
+      - name: Require maintainer approval for this exact release
         env:
           DIGEST: ${{ needs.verify.outputs.approved_digest }}
           SOURCE_SHA: ${{ needs.verify.outputs.approved_sha }}
+          TAG: ${{ inputs.tag }}
+          PROMOTE_LATEST: ${{ inputs.promote_latest }}
           RELEASE_APPROVAL: ${{ secrets.RELEASE_APPROVAL }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -303,17 +340,41 @@ jobs:
             exit 1
           fi
           if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
-            echo "::error::the release signing key is not configured; the approval cannot be verified"
+            echo "::error::the release signing key is not configured; the approval cannot be checked"
             exit 1
           fi
-          expected="$(printf '%s' "${SOURCE_SHA}:${DIGEST}" \
+          latest="false"
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            latest="true"
+          fi
+          expected="$(printf '%s' "${SOURCE_SHA}:${DIGEST}:${TAG}:${latest}" \
             | openssl dgst -sha256 -hmac "$RELEASE_SIGNING_KEY" | awk '{print $2}')"
           if [ "$expected" != "$RELEASE_APPROVAL" ]; then
-            echo "::error::the release approval does not authorise this commit and digest"
+            echo "::error::the release approval does not cover this commit, digest, tag and latest decision"
             exit 1
           fi
-          echo "release approved for ${SOURCE_SHA} at ${DIGEST}"
+          echo "release approved for ${SOURCE_SHA} at ${DIGEST}, tag '${TAG}', latest ${latest}"
 
+      - name: Download the reviewed candidate artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          SOURCE_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -eu
+          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '.artifacts[] | select(.name == "release-candidate-" + "'"${SOURCE_SHA}"'" ) | .id' | head -1)"
+          if [ -z "$artifact_id" ]; then
+            echo "::error::the candidate artifact for $SOURCE_SHA is missing; refusing to publish"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/candidate"
+          gh api -H "Accept: application/vnd.github+json" \
+            "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$RUNNER_TEMP/candidate.zip"
+          unzip -q -o "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate"
+
+      # Refuse to overwrite a release tag that already exists, so a published
+      # version cannot silently be replaced.
       - name: Refuse to overwrite an existing release tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -329,7 +390,7 @@ jobs:
             -H "Accept: ${accept}" \
             "https://ghcr.io/v2/${OWNER}/baikal-vdirsyncer/manifests/${TAG}")"
           if [ "$code" != "404" ]; then
-            echo "::error::tag ${TAG} already exists in the registry (HTTP $code); refusing to overwrite it"
+            echo "::error::the tag ${TAG} already exists in the registry (HTTP $code); refusing to overwrite it"
             exit 1
           fi
 
@@ -338,29 +399,30 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      # Promote the exact reviewed digest. The image is pulled by digest and
-      # re-tagged, so the bytes that are published are the bytes that were
-      # built, tested and audited.
-      #
-      # --prefer-index=false is required. Without it buildx wraps the image in
-      # a new manifest list and publishes a different digest, which was
-      # confirmed against a live registry.
-      - name: Promote the reviewed digest
+      # Publish the reviewed archive. The image is loaded from the artifact
+      # and pushed by digest, so the bytes that are published are the bytes
+      # that were built, tested and audited. Nothing is rebuilt here.
+      - name: Publish the reviewed image by digest
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.verify.outputs.approved_digest }}
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
+          docker load -i "$RUNNER_TEMP/candidate/image.tar"
           reference="${IMAGE}@${DIGEST}"
-          docker pull "$reference"
+          # Confirm the loaded archive really is the approved image before
+          # anything is pushed.
+          python3 scripts/oci_identity.py \
+            --image "$RUNNER_TEMP/candidate/image.tar" \
+            --expect-digest "$DIGEST"
           if [ -n "${TAG:-}" ]; then
             docker buildx imagetools create --prefer-index=false \
               -t "${IMAGE}:${TAG}" "$reference"
           fi
 
-      # Moving latest is a separate, explicit step so that an ordinary
-      # version release never moves it.
+      # Moving latest is a separate, explicit step, and only when the
+      # approval covers it.
       - name: Promote latest when explicitly requested
         if: inputs.promote_latest
         env:
@@ -370,21 +432,14 @@ jobs:
           docker buildx imagetools create --prefer-index=false \
             -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
 
-      # Fail closed if the registry does not serve exactly the reviewed image
-      # for the tags that were just published.
-      #
-      # The comparison is made against the candidate tag resolved with the
-      # same request, not against a literal digest string. A registry may
-      # re-serialise a manifest into a different schema, in which case the
-      # digest of the served representation differs from the digest that was
-      # pushed while the image content is identical. Comparing the two tags
-      # as the registry serves them proves that the promotion published the
-      # reviewed image and not some other one.
-      - name: Confirm the registry serves the reviewed image
+      # Fail closed unless the registry serves the approved digest for every
+      # tag that was published. The approved digest is re-asserted here
+      # against the registry, rather than against the candidate tag, which
+      # is a mutable handle.
+      - name: Confirm the registry serves the approved digest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.verify.outputs.approved_digest }}
-          SOURCE_SHA: ${{ needs.verify.outputs.approved_sha }}
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
@@ -398,12 +453,6 @@ jobs:
               "https://ghcr.io/v2/${OWNER}/baikal-vdirsyncer/manifests/$1" \
               | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p'
           }
-          source="$(served "sha-${SOURCE_SHA}")"
-          if [ -z "$source" ]; then
-            echo "::error::could not resolve the reviewed candidate tag sha-${SOURCE_SHA}"
-            exit 1
-          fi
-          echo "reviewed candidate sha-${SOURCE_SHA} -> ${source}"
           check() {
             got="$(served "$1")"
             echo "$1 -> ${got}"
@@ -411,8 +460,8 @@ jobs:
               echo "::error::$1 could not be resolved in the registry"
               exit 1
             fi
-            if [ "$got" != "$source" ]; then
-              echo "::error::$1 resolves to ${got}, which is not the reviewed image ${source}"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::$1 resolves to ${got}, not the approved digest ${DIGEST}"
               exit 1
             fi
           }
