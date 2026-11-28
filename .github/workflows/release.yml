@@ -70,6 +70,10 @@ on:
         required: false
         type: boolean
         default: false
+      vulnerability_waiver:
+        description: 'Explicit waiver for vulnerability findings, as severity:count, e.g. HIGH:7'
+        required: false
+        type: string
 
 # No write permission is granted at workflow level. Each job declares its own.
 permissions:
@@ -238,6 +242,7 @@ jobs:
         env:
           DIGEST: ${{ inputs.image_digest }}
           SOURCE_SHA: ${{ inputs.expected_sha }}
+          WAIVER: ${{ inputs.vulnerability_waiver }}
         run: |
           set -eu
           python3 scripts/verify-release-evidence.py \
@@ -245,7 +250,8 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/candidate" \
             --image "$RUNNER_TEMP/candidate/image.tar" \
             --digest "$DIGEST" \
-            --source-sha "$SOURCE_SHA"
+            --source-sha "$SOURCE_SHA" \
+            ${WAIVER:+--waiver "$WAIVER"}
 
       # The registry is the authority on what the package currently serves.
       # The candidate tag is only a lookup handle. The identity that matters
@@ -318,10 +324,10 @@ jobs:
       packages: write
     steps:
       # The maintainer authorisation. The stored value is the HMAC of the
-      # commit, the digest, the requested tag and the latest decision, keyed
-      # by the release signing key. It therefore authorises exactly one
-      # release: an approval captured for one image, tag or latest decision
-      # cannot be replayed for another.
+      # commit, the digest, the requested tag, the latest decision and the
+      # vulnerability waiver, keyed by the release signing key. It therefore
+      # authorises exactly one release: an approval captured for one image,
+      # tag, latest decision or waiver cannot be replayed for another.
       #
       # This is a single maintainer authorisation, not a two person
       # approval. The plan does not provide the mechanism for the latter.
@@ -331,6 +337,7 @@ jobs:
           SOURCE_SHA: ${{ needs.verify.outputs.approved_sha }}
           TAG: ${{ inputs.tag }}
           PROMOTE_LATEST: ${{ inputs.promote_latest }}
+          WAIVER: ${{ inputs.vulnerability_waiver }}
           RELEASE_APPROVAL: ${{ secrets.RELEASE_APPROVAL }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -347,13 +354,14 @@ jobs:
           if [ "$PROMOTE_LATEST" = "true" ]; then
             latest="true"
           fi
-          expected="$(printf '%s' "${SOURCE_SHA}:${DIGEST}:${TAG}:${latest}" \
+          waiver="${WAIVER:-}"
+          expected="$(printf '%s' "${SOURCE_SHA}:${DIGEST}:${TAG}:${latest}:${waiver}" \
             | openssl dgst -sha256 -hmac "$RELEASE_SIGNING_KEY" | awk '{print $2}')"
           if [ "$expected" != "$RELEASE_APPROVAL" ]; then
-            echo "::error::the release approval does not cover this commit, digest, tag and latest decision"
+            echo "::error::the release approval does not cover this commit, digest, tag, latest decision and waiver"
             exit 1
           fi
-          echo "release approved for ${SOURCE_SHA} at ${DIGEST}, tag '${TAG}', latest ${latest}"
+          echo "release approved for ${SOURCE_SHA} at ${DIGEST}, tag '${TAG}', latest ${latest}, waiver '${waiver}'"
 
       - name: Download the reviewed candidate artifact
         env:

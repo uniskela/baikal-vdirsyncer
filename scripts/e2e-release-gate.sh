@@ -164,12 +164,36 @@ PY
 expect_fail "an image with high severity findings is refused" \
   bash -c 'cp "$0/evidence/findings.json" "$0/f.bak";
            printf "%s" "{\"Results\":[{\"Vulnerabilities\":[{\"Severity\":\"HIGH\"}],\"Packages\":[]}]}" > "$0/evidence/findings.json";
-           python3 "$1/scripts/generate-release-evidence.py" --image-digest "$4" --image-archive "$0/image.tar" \
-             --source-sha "$5" \
+           python3 "$1/scripts/generate-release-evidence.py" --image-digest "$2" --image-archive "$0/image.tar" \
+             --source-sha "$3" \
              --source-ref refs/heads/main --run-id 1 --workflow w --evidence-dir "$0/evidence" \
              --output "$0/evidence/release-evidence.json" >/dev/null 2>&1;
            python3 "$1/scripts/verify-release-evidence.py" --manifest "$0/evidence/release-evidence.json" \
-             --evidence-dir "$0/evidence" --image "$0/image.tar" --digest "$4" --source-sha "$5" >/dev/null 2>&1;
+             --evidence-dir "$0/evidence" --image "$0/image.tar" --digest "$2" --source-sha "$3" >/dev/null 2>&1;
+           rc=$?; mv "$0/f.bak" "$0/evidence/findings.json"; exit $rc' "$WORK" "$REPO_ROOT" "$DIGEST" "$SHA"
+
+expect_ok "a matching waiver allows an image with high severity findings" \
+  bash -c 'cp "$0/evidence/findings.json" "$0/f.bak";
+           printf "%s" "{\"Results\":[{\"Vulnerabilities\":[{\"Severity\":\"HIGH\"}],\"Packages\":[]}]}" > "$0/evidence/findings.json";
+           python3 "$1/scripts/generate-release-evidence.py" --image-digest "$2" --image-archive "$0/image.tar" \
+             --source-sha "$3" \
+             --source-ref refs/heads/main --run-id 1 --workflow w --evidence-dir "$0/evidence" \
+             --output "$0/evidence/release-evidence.json" >/dev/null 2>&1;
+           python3 "$1/scripts/verify-release-evidence.py" --manifest "$0/evidence/release-evidence.json" \
+             --evidence-dir "$0/evidence" --image "$0/image.tar" --digest "$2" --source-sha "$3" \
+             --waiver HIGH:1 >/dev/null 2>&1;
+           rc=$?; mv "$0/f.bak" "$0/evidence/findings.json"; exit $rc' "$WORK" "$REPO_ROOT" "$DIGEST" "$SHA"
+
+expect_fail "a waiver for the wrong count is refused" \
+  bash -c 'cp "$0/evidence/findings.json" "$0/f.bak";
+           printf "%s" "{\"Results\":[{\"Vulnerabilities\":[{\"Severity\":\"HIGH\"}],\"Packages\":[]}]}" > "$0/evidence/findings.json";
+           python3 "$1/scripts/generate-release-evidence.py" --image-digest "$2" --image-archive "$0/image.tar" \
+             --source-sha "$3" \
+             --source-ref refs/heads/main --run-id 1 --workflow w --evidence-dir "$0/evidence" \
+             --output "$0/evidence/release-evidence.json" >/dev/null 2>&1;
+           python3 "$1/scripts/verify-release-evidence.py" --manifest "$0/evidence/release-evidence.json" \
+             --evidence-dir "$0/evidence" --image "$0/image.tar" --digest "$2" --source-sha "$3" \
+             --waiver HIGH:5 >/dev/null 2>&1;
            rc=$?; mv "$0/f.bak" "$0/evidence/findings.json"; exit $rc' "$WORK" "$REPO_ROOT" "$DIGEST" "$SHA"
 
 # ---------------------------------------------------------------------
@@ -178,31 +202,34 @@ expect_fail "an image with high severity findings is refused" \
 head_ "approval: bound to commit, digest, tag and the latest decision"
 
 KEY="e2e-release-key"
-APPROVE() { printf '%s' "$1:$2:$3:$4" | openssl dgst -sha256 -hmac "$KEY" | awk '{print $2}'; }
-GOOD="$(APPROVE "$SHA" "$DIGEST" "$TAG" "false")"
+APPROVE() { printf '%s' "$1:$2:$3:$4:$5" | openssl dgst -sha256 -hmac "$KEY" | awk '{print $2}'; }
+GOOD="$(APPROVE "$SHA" "$DIGEST" "$TAG" "false" "")"
 
 # The workflow recomputes the expected value from the request it is
 # publishing and compares it with the stored approval. These cases check
 # that a stored approval for one release does not authorise a different
 # request.
 approval_authorises() {
-  local name="$1" sha="$2" digest="$3" tag="$4" latest="$5" stored="$6"
-  local expected; expected="$(APPROVE "$sha" "$digest" "$tag" "$latest")"
+  local name="$1" sha="$2" digest="$3" tag="$4" latest="$5" waiver="$6" stored="$7"
+  local expected; expected="$(APPROVE "$sha" "$digest" "$tag" "$latest" "$waiver")"
   if [ "$expected" = "$stored" ]; then ok "$name"; else bad "$name"; fi
 }
 approval_refuses() {
-  local name="$1" sha="$2" digest="$3" tag="$4" latest="$5" stored="$6"
-  local expected; expected="$(APPROVE "$sha" "$digest" "$tag" "$latest")"
+  local name="$1" sha="$2" digest="$3" tag="$4" latest="$5" waiver="$6" stored="$7"
+  local expected; expected="$(APPROVE "$sha" "$digest" "$tag" "$latest" "$waiver")"
   if [ "$expected" != "$stored" ]; then ok "$name"; else bad "$name (the stored approval was accepted)"; fi
 }
-approval_authorises "an approval for this exact release is accepted" "$SHA" "$DIGEST" "$TAG" "false" "$GOOD"
-approval_refuses "an approval for another commit is refused" "$(printf 'b%.0s' $(seq 1 40))" "$DIGEST" "$TAG" "false" "$GOOD"
-approval_refuses "an approval for another digest is refused" "$SHA" "$(printf 'b%.0s' $(seq 1 64))" "$TAG" "false" "$GOOD"
-approval_refuses "an approval for another tag is refused" "$SHA" "$DIGEST" "v9.9.9" "false" "$GOOD"
-approval_refuses "an approval without latest is refused for a latest release" "$SHA" "$DIGEST" "$TAG" "true" "$GOOD"
-approval_refuses "an approval with latest is refused for a release without latest" "$SHA" "$DIGEST" "$TAG" "false" \
-  "$(APPROVE "$SHA" "$DIGEST" "$TAG" "true")"
-approval_refuses "an empty approval is refused" "$SHA" "$DIGEST" "$TAG" "false" ""
+approval_authorises "an approval for this exact release is accepted" "$SHA" "$DIGEST" "$TAG" "false" "" "$GOOD"
+approval_refuses "an approval for another commit is refused" "$(printf 'b%.0s' $(seq 1 40))" "$DIGEST" "$TAG" "false" "" "$GOOD"
+approval_refuses "an approval for another digest is refused" "$SHA" "$(printf 'b%.0s' $(seq 1 64))" "$TAG" "false" "" "$GOOD"
+approval_refuses "an approval for another tag is refused" "$SHA" "$DIGEST" "v9.9.9" "false" "" "$GOOD"
+approval_refuses "an approval without latest is refused for a latest release" "$SHA" "$DIGEST" "$TAG" "true" "" "$GOOD"
+approval_refuses "an approval with latest is refused for a release without latest" "$SHA" "$DIGEST" "$TAG" "false" "" \
+  "$(APPROVE "$SHA" "$DIGEST" "$TAG" "true" "")"
+approval_refuses "an approval without a waiver is refused for a waived release" "$SHA" "$DIGEST" "$TAG" "false" "HIGH:7" "$GOOD"
+approval_refuses "an approval for a different waiver is refused" "$SHA" "$DIGEST" "$TAG" "false" "HIGH:9" \
+  "$(APPROVE "$SHA" "$DIGEST" "$TAG" "false" "HIGH:7")"
+approval_refuses "an empty approval is refused" "$SHA" "$DIGEST" "$TAG" "false" "" ""
 
 # ---------------------------------------------------------------------
 # Publication stage.

@@ -46,23 +46,31 @@ def valid_run_id(value: str) -> bool:
     return bool(RUN_ID_RE.match(value))
 
 
-def approval_for(source_sha: str, digest: str, tag: str, latest: str, key: str) -> str:
+def approval_for(
+    source_sha: str, digest: str, tag: str, latest: str, waiver: str, key: str
+) -> str:
     """Compute the approval value for one release."""
     return hmac.new(
         key.encode("utf-8"),
-        f"{source_sha}:{digest}:{tag}:{latest}".encode("utf-8"),
+        f"{source_sha}:{digest}:{tag}:{latest}:{waiver}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 
 
 def approval_ok(
-    source_sha: str, digest: str, tag: str, latest: str, approval: str, key: str
+    source_sha: str,
+    digest: str,
+    tag: str,
+    latest: str,
+    waiver: str,
+    approval: str,
+    key: str,
 ) -> bool:
     """Check an approval value the way the workflow does."""
     if not approval:
         return False
     return hmac.compare_digest(
-        approval_for(source_sha, digest, tag, latest, key), approval
+        approval_for(source_sha, digest, tag, latest, waiver, key), approval
     )
 
 
@@ -138,38 +146,50 @@ class ApprovalBindingTest(unittest.TestCase):
     """The approval authorises exactly one commit, digest, tag and decision."""
 
     def test_accepts_a_matching_approval(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
-        self.assertTrue(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "", KEY)
+        self.assertTrue(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, KEY))
 
     def test_rejects_an_empty_approval(self) -> None:
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", KEY))
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", "", KEY))
 
     def test_rejects_an_unrelated_approval(self) -> None:
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "deadbeef", KEY))
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", "deadbeef", KEY))
 
     def test_rejects_an_approval_for_a_different_digest(self) -> None:
-        approval = approval_for(SOURCE_SHA, OTHER_DIGEST, TAG, "false", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+        approval = approval_for(SOURCE_SHA, OTHER_DIGEST, TAG, "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, KEY))
 
     def test_rejects_an_approval_for_a_different_commit(self) -> None:
-        approval = approval_for(OTHER_SHA, DIGEST, TAG, "false", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+        approval = approval_for(OTHER_SHA, DIGEST, TAG, "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, KEY))
 
     def test_rejects_an_approval_for_a_different_tag(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, "v9.9.9", "false", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+        approval = approval_for(SOURCE_SHA, DIGEST, "v9.9.9", "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, KEY))
 
     def test_rejects_an_approval_that_does_not_cover_latest(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "true", approval, KEY))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "true", "", approval, KEY))
 
     def test_rejects_an_approval_that_covers_latest_when_not_requested(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "true", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, KEY))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "true", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, KEY))
+
+    def test_rejects_an_approval_that_does_not_cover_a_waiver(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "HIGH:7", approval, KEY))
+
+    def test_rejects_an_approval_for_a_different_waiver(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "HIGH:7", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "HIGH:9", approval, KEY))
+
+    def test_accepts_an_approval_that_covers_the_waiver(self) -> None:
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "HIGH:7", KEY)
+        self.assertTrue(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "HIGH:7", approval, KEY))
 
     def test_rejects_an_approval_made_with_a_different_key(self) -> None:
-        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", KEY)
-        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", approval, "another-key"))
+        approval = approval_for(SOURCE_SHA, DIGEST, TAG, "false", "", KEY)
+        self.assertFalse(approval_ok(SOURCE_SHA, DIGEST, TAG, "false", "", approval, "another-key"))
 
 
 class DispatchRefTest(unittest.TestCase):

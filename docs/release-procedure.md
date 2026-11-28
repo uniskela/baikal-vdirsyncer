@@ -34,6 +34,12 @@ and verifiable: the digest of the manifest bytes must equal the name the
 blob is stored under. `scripts/oci_identity.py` performs that check and
 refuses any archive whose contents do not match the digest they claim.
 
+The archive is published in two steps. It is first pushed under a candidate
+tag, which is what puts the reviewed image into the registry, because a
+digest can only be promoted once the registry holds it. The digest is then
+promoted to the release tag. The candidate tag is a staging handle and is
+never used as the identity.
+
 ### Why a digest and not a tag
 
 A tag is a mutable pointer. Pushing a different image to an existing tag
@@ -64,7 +70,8 @@ This section states plainly what the gate does and does not protect against.
   against the approved digest before anything is pushed, and the registry
   is read back afterwards.
 * An image with unresolved `HIGH` or `CRITICAL` vulnerability findings
-  cannot be published.
+  cannot be published, unless the maintainer records an explicit waiver
+  that names the severity and the exact number of findings it covers.
 * A release tag that already exists is not overwritten.
 * `latest` is moved only on an explicit request that the approval covers.
 
@@ -196,17 +203,29 @@ records it as `image_digest`, and `image-identity.json` records it as
 
 ### Step 3: Compute the approval
 
-The approval authorises exactly one commit, digest, tag and latest
-decision. Compute it with the release signing key:
+The approval authorises exactly one commit, digest, tag, latest decision and
+vulnerability waiver. Compute it with the release signing key:
 
 ```bash
-printf '%s' "<commit-sha>:<sha256-digest>:<tag>:<true|false>" \
+printf '%s' "<commit-sha>:<sha256-digest>:<tag>:<true|false>:<waiver>" \
   | openssl dgst -sha256 -hmac "<RELEASE_SIGNING_KEY>" \
   | awk '{print $2}'
 ```
 
-The tag is empty when no version tag is published. The last field is
-`true` when `latest` should be moved and `false` otherwise.
+The tag is empty when no version tag is published. The `true|false` field
+says whether `latest` should be moved. The waiver is empty when no
+vulnerability findings are being waived, and otherwise looks like
+`HIGH:7`, naming the severity and the exact number of findings covered.
+
+The waiver matters because the current image carries findings. The build
+that produced the reviewed artifact reported 7 `HIGH` findings and 7
+`MEDIUM` findings, all in the base image's packages: `musl`, `musl-utils`,
+`msgpack`, `setuptools` and `urllib3`. These are pre-existing, they are not
+caused by this workflow, and they are present in the image that the
+maintainer already runs. Without a waiver the release is refused, which is
+the intended behaviour. The waiver is a conscious decision to publish an
+image that is known to carry those findings, it is recorded in the approval
+and it is bound to that exact set of findings.
 
 Then store it as the approval secret:
 
@@ -214,9 +233,9 @@ Then store it as the approval secret:
 gh secret set RELEASE_APPROVAL --env release --repo OWNER/REPO
 ```
 
-Because the approval is bound to the commit, the digest, the tag and the
-latest decision, an approval captured for one release cannot be used for
-another.
+Because the approval is bound to the commit, the digest, the tag, the
+latest decision and the waiver, an approval captured for one release cannot
+be used for another.
 
 ### Step 4: Dispatch the release workflow
 
@@ -226,7 +245,8 @@ gh workflow run release.yml --repo OWNER/REPO --ref main \
   -f expected_sha="<commit-sha>" \
   -f build_run_id="<run id>" \
   -f tag=v1.2.3 \
-  -f promote_latest=true
+  -f promote_latest=true \
+  -f vulnerability_waiver="HIGH:7"
 ```
 
 The workflow must be dispatched from `main`. The `release` environment
@@ -266,8 +286,11 @@ of publishing:
   the approved image.
 - The image has an unresolved `HIGH` or `CRITICAL` vulnerability.
 - The `release` approval secret is missing.
-- The approval does not cover this commit, digest, tag and latest decision.
+- The approval does not cover this commit, digest, tag, latest decision and
+  waiver.
 - The release signing key is missing.
+- The image has unresolved `HIGH` or `CRITICAL` findings and no matching
+  waiver was supplied, or the waiver does not match the findings.
 - The `release` environment does not enforce the `main` branch policy.
 - The version tag already exists in the registry.
 - After publishing, a published tag does not resolve to the approved digest.

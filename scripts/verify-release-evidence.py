@@ -161,20 +161,43 @@ def check_image(evidence_dir: pathlib.Path, image_archive: pathlib.Path, manifes
         )
 
 
-def check_audit_findings(manifest: dict) -> None:
-    """Fail closed on high or critical vulnerabilities."""
+def check_audit_findings(manifest: dict, waiver: dict | None = None) -> None:
+    """Fail closed on high or critical vulnerabilities.
+
+    A waiver is an explicit, recorded decision to publish an image that
+    still carries findings. It names the severity and the number of
+    findings it covers, so a waiver for one image does not silently cover
+    a different or larger set of findings.
+    """
     findings = manifest.get("vulnerabilities")
     if not isinstance(findings, dict):
         fail("the evidence bundle does not contain the vulnerability summary")
+
     for severity in ("CRITICAL", "HIGH"):
         count = findings.get(severity)
         if not isinstance(count, int):
             fail(f"the vulnerability summary is missing a {severity} count")
-        if count > 0:
+        if count <= 0:
+            continue
+        if waiver is None:
             fail(
                 f"the image has {count} {severity} vulnerability findings; "
                 "publication is blocked until they are resolved or explicitly waived"
             )
+        if waiver.get("severity") != severity:
+            fail(
+                f"the waiver covers {waiver.get('severity')} findings, but the image has "
+                f"{count} {severity} findings"
+            )
+        if waiver.get("count") != count:
+            fail(
+                f"the waiver covers {waiver.get('count')} findings, but the image has {count} "
+                f"{severity} findings; the waiver does not apply"
+            )
+        print(
+            f"::warning::the image has {count} {severity} vulnerability findings that are "
+            "covered by an explicit waiver"
+        )
 
 
 def main(argv: list[str]) -> int:
@@ -184,13 +207,26 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--image", required=True, type=pathlib.Path, help="archived image")
     parser.add_argument("--digest", required=True, help="digest requested for publication")
     parser.add_argument("--source-sha", default="", help="commit under review")
+    parser.add_argument(
+        "--waiver",
+        default="",
+        help="explicit waiver for vulnerability findings, as severity:count, e.g. HIGH:7",
+    )
     args = parser.parse_args(argv)
+
+    waiver = None
+    if args.waiver:
+        severity, _, count = args.waiver.partition(":")
+        try:
+            waiver = {"severity": severity.strip(), "count": int(count.strip())}
+        except ValueError:
+            fail(f"the waiver must look like severity:count, not {args.waiver!r}")
 
     manifest = load_manifest(args.manifest)
     digest = check_identity(manifest, args.digest, args.source_sha)
     check_checksums(args.evidence_dir, args.manifest, manifest)
     check_image(args.evidence_dir, args.image, manifest, digest)
-    check_audit_findings(manifest)
+    check_audit_findings(manifest, waiver)
 
     print(f"release evidence verified for {digest}")
     print(f"source commit {manifest.get('source_sha')} from {manifest.get('source_ref')}")

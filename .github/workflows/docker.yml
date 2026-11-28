@@ -141,14 +141,21 @@ jobs:
 
       # The artifact holds the image archive and the complete evidence
       # bundle, so that the release workflow can verify both before it
-      # publishes anything.
+      # publishes anything. The contents are uploaded flat, so that the
+      # release workflow finds them at a known place.
+      - name: Stage the image and its evidence bundle
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bridge-candidate"
+          cp "$RUNNER_TEMP/bridge-release/image.tar" "$RUNNER_TEMP/bridge-candidate/image.tar"
+          cp "$RUNNER_TEMP/bridge-release/image-identity.json" "$RUNNER_TEMP/bridge-candidate/image-identity.json"
+          cp "$RUNNER_TEMP/bridge-audit/." "$RUNNER_TEMP/bridge-candidate/"
+          ls -la "$RUNNER_TEMP/bridge-candidate"
       - name: Upload the image and its evidence bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/bridge-release/
-            ${{ runner.temp }}/bridge-audit/
+          path: ${{ runner.temp }}/bridge-candidate/
           if-no-files-found: error
           retention-days: 30
 

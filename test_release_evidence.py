@@ -134,15 +134,17 @@ class ReleaseEvidenceTest(unittest.TestCase):
             "--output", str(self.manifest),
         )
 
-    def verify(self, digest: str | None = None, source_sha: str = "") -> subprocess.CompletedProcess:
-        return run(
-            VERIFY,
+    def verify(self, digest: str | None = None, source_sha: str = "", waiver: str = "") -> subprocess.CompletedProcess:
+        args = [
             "--manifest", str(self.manifest),
             "--evidence-dir", str(self.evidence),
             "--image", str(self.image),
             "--digest", digest or self.archive_digest,
             "--source-sha", source_sha,
-        )
+        ]
+        if waiver:
+            args += ["--waiver", waiver]
+        return run(VERIFY, *args)
 
     # --- generation -----------------------------------------------------
 
@@ -259,6 +261,41 @@ class ReleaseEvidenceTest(unittest.TestCase):
         result = self.verify()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("CRITICAL vulnerability", result.stdout + result.stderr)
+
+    def test_verification_accepts_a_matching_waiver(self) -> None:
+        (self.evidence / "findings.json").write_text(
+            json.dumps({"Results": [{"Vulnerabilities": [{"Severity": "HIGH"}], "Packages": []}]}),
+            encoding="utf-8",
+        )
+        self.generate()
+        result = self.verify(waiver="HIGH:1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_verification_rejects_a_waiver_for_the_wrong_count(self) -> None:
+        (self.evidence / "findings.json").write_text(
+            json.dumps({"Results": [{"Vulnerabilities": [{"Severity": "HIGH"}], "Packages": []}]}),
+            encoding="utf-8",
+        )
+        self.generate()
+        result = self.verify(waiver="HIGH:5")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("waiver does not apply", result.stdout + result.stderr)
+
+    def test_verification_rejects_a_waiver_for_the_wrong_severity(self) -> None:
+        (self.evidence / "findings.json").write_text(
+            json.dumps({"Results": [{"Vulnerabilities": [{"Severity": "HIGH"}], "Packages": []}]}),
+            encoding="utf-8",
+        )
+        self.generate()
+        result = self.verify(waiver="CRITICAL:1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("waiver covers", result.stdout + result.stderr)
+
+    def test_verification_rejects_a_malformed_waiver(self) -> None:
+        self.generate()
+        result = self.verify(waiver="HIGH")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("severity:count", result.stdout + result.stderr)
 
     def test_verification_rejects_a_malformed_digest(self) -> None:
         self.generate()
