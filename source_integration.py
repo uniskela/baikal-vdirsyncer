@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 import aiohttp
+from vdirsyncer.cli.config import Config
+from vdirsyncer.cli.discover import _get_collections_cache_key
 from vdirsyncer.storage.bridge_transport import DAVTransportError, SOURCE_METHODS
 from vdirsyncer.storage.dav import CalDAVStorage
 
@@ -492,10 +494,19 @@ class SourceIntegration(unittest.TestCase):
     def test_manual_cache_rejects_untrusted_fields_on_both_sides(self):
         self.dav.local[LOCAL_HOME + "personal/"] = {}
         self.seed("cache", "Synthetic cache compatibility")
-        self.command("manual", "discover")
-        self.command("manual")
+        # The baseline vdirsyncer 0.21.0 cache stored only these discovery deltas.
+        pair = Config.from_filename_or_environment(str(self.config)).get_pair("mirror")
+        original = json.dumps({
+            "cache_key": _get_collections_cache_key(pair),
+            "collections": [["personal", [
+                {"collection": "source", "url": SHARD + SOURCE_CAL},
+                {"collection": "personal", "url": BAIKAL + LOCAL_HOME + "personal/"},
+            ]]],
+        })
+        self.status.mkdir()
         cache = self.status / "mirror.collections"
-        original = cache.read_text()
+        cache.write_text(original)
+        self.command("manual")
         item_state = {p.name: p.read_bytes() for p in self.status.glob("mirror/*.items")}
         self.assertTrue(item_state)
         output = (self.feeds / "personal.ics").read_bytes()
@@ -507,7 +518,8 @@ class SourceIntegration(unittest.TestCase):
                 "password": "unexpected", "auth": "digest", "verify": False, "read_only": False,
                 "collection": "unmapped", "url": SINK + "/unmapped/",
             }
-            for field, value in invalid.items():
+            wrong_collection_url = (SHARD, BAIKAL)[side] + "/unmapped/"
+            for field, value in [*invalid.items(), ("url", wrong_collection_url)]:
                 with self.subTest(side=side, field=field):
                     cached = json.loads(original)
                     cached["collections"][0][1][side][field] = value
