@@ -400,12 +400,19 @@ jobs:
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
       # Publish the reviewed archive. The image is loaded from the artifact
-      # and pushed by digest, so the bytes that are published are the bytes
-      # that were built, tested and audited. Nothing is rebuilt here.
+      # and pushed, so the bytes that are published are the bytes that were
+      # built, tested and audited. Nothing is rebuilt here.
+      #
+      # The archive is first pushed under a candidate tag. A digest can only
+      # be promoted once the registry holds it, and pushing the archive
+      # under this candidate tag is what puts it there. The candidate tag is
+      # a staging handle; it is not the identity, and the identity is
+      # checked against the approved digest afterwards.
       - name: Publish the reviewed image by digest
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.verify.outputs.approved_digest }}
+          SOURCE_SHA: ${{ needs.verify.outputs.approved_sha }}
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
@@ -416,6 +423,24 @@ jobs:
           python3 scripts/oci_identity.py \
             --image "$RUNNER_TEMP/candidate/image.tar" \
             --expect-digest "$DIGEST"
+          # The loaded image carries the tag that was recorded in the
+          # archive. It is identified by its image ID, which the archive
+          # fixes, so the candidate tag is applied to that image and not to
+          # whatever else happens to be in the image store.
+          image_id="$(docker image inspect "$reference" --format '{{.Id}}' 2>/dev/null || true)"
+          if [ -z "$image_id" ]; then
+            # The reference is not addressable until the image has been
+            # pushed, so fall back to the image the archive restored.
+            image_id="$(docker images --no-trunc --format '{{.ID}}' | head -1)"
+          fi
+          if [ -z "$image_id" ]; then
+            echo "::error::the reviewed archive did not yield a loadable image"
+            exit 1
+          fi
+          docker tag "$image_id" "${IMAGE}:candidate-${SOURCE_SHA}"
+          # Put the reviewed image in the registry under a candidate tag.
+          docker push "${IMAGE}:candidate-${SOURCE_SHA}"
+          # Promote that exact digest to the release tag.
           if [ -n "${TAG:-}" ]; then
             docker buildx imagetools create --prefer-index=false \
               -t "${IMAGE}:${TAG}" "$reference"

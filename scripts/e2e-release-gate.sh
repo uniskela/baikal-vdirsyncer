@@ -213,9 +213,18 @@ docker login "$REGISTRY" -u test --password-stdin <<< "test" >/dev/null 2>&1 || 
 
 expect_ok "the reviewed archive loads" docker load -i "$WORK/image.tar"
 
-# The candidate tag carries the reviewed image.
-docker push "$IMAGE:candidate" >"$WORK/push" 2>&1 || true
-CANDIDATE_DIGEST="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$WORK/push" | tail -1)"
+# The reviewed bytes are pushed under a candidate tag first. A digest can
+# only be promoted once the registry holds it, so this is what puts the
+# reviewed image in the registry.
+image_id="$(docker image inspect "$IMAGE:candidate" --format '{{.Id}}' 2>/dev/null || true)"
+if [ -n "$image_id" ]; then
+  docker tag "$image_id" "$IMAGE:candidate-$SHA" >/dev/null 2>&1 || true
+else
+  docker tag "$IMAGE:candidate" "$IMAGE:candidate-$SHA" >/dev/null 2>&1 || true
+fi
+expect_ok "the reviewed image is pushed under a candidate tag" docker push "$IMAGE:candidate-$SHA"
+
+CANDIDATE_DIGEST="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$IMAGE:candidate-$SHA" 2>/dev/null | tr -d '"' || true)"
 echo "  candidate tag digest in the registry: ${CANDIDATE_DIGEST:-<none>}"
 if [ "$CANDIDATE_DIGEST" = "$DIGEST" ]; then
   ok "the candidate tag serves the digest derived from the archive"
