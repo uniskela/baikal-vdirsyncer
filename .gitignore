@@ -1,0 +1,12 @@
+.env
+secrets/*
+!secrets/.gitkeep
+config/vdirsyncer.ini
+__pycache__/
+*.pyc
+*.ics
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.bak
