@@ -69,8 +69,10 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/bridge-audit"
           docker image inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Id}}' > "$RUNNER_TEMP/bridge-audit/image-id.txt"
-          docker image inspect bfren/baikal:baikal0.13.0-3.0.5 --format '{{json .RepoDigests}}' > "$RUNNER_TEMP/bridge-audit/base-digests.json"
-          docker save "$IMAGE:sha-$GITHUB_SHA" -o "$RUNNER_TEMP/bridge-image.tar"
+          # BuildKit need not register the base image in the local image store.
+          # The digest-pinned FROM is the actual build input, not a later tag lookup.
+          python3 -c 'import json,re,pathlib; ref=pathlib.Path("Dockerfile").read_text().splitlines()[0].split()[1]; assert re.search(r"@sha256:[0-9a-f]{64}$",ref); print(json.dumps([ref]))' > "$RUNNER_TEMP/bridge-audit/base-digests.json"
+          docker save --platform linux/amd64 "$IMAGE:sha-$GITHUB_SHA" -o "$RUNNER_TEMP/bridge-image.tar"
           docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
             -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
             image --input /image.tar --scanners vuln,license --format json --output /out/findings.json --exit-code 0

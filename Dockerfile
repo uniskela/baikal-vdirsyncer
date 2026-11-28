@@ -1,4 +1,4 @@
-FROM bfren/baikal:baikal0.13.0-3.0.5
+FROM bfren/baikal:baikal0.13.0-3.0.5@sha256:67e0d878cafac051014fbcf35318133e19ba1b6d6926e0bc63fc750e021e9922
 USER root
 RUN apk add --no-cache python3 py3-pip ca-certificates \
     && apk add --no-cache --virtual .python-build build-base python3-dev libffi-dev libxml2-dev libxslt-dev openssl-dev cargo \
