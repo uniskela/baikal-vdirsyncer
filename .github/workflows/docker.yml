@@ -149,7 +149,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bridge-candidate"
           cp "$RUNNER_TEMP/bridge-release/image.tar" "$RUNNER_TEMP/bridge-candidate/image.tar"
           cp "$RUNNER_TEMP/bridge-release/image-identity.json" "$RUNNER_TEMP/bridge-candidate/image-identity.json"
-          cp "$RUNNER_TEMP/bridge-audit/." "$RUNNER_TEMP/bridge-candidate/"
+          cp -r "$RUNNER_TEMP/bridge-audit/." "$RUNNER_TEMP/bridge-candidate/"
           ls -la "$RUNNER_TEMP/bridge-candidate"
       - name: Upload the image and its evidence bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
