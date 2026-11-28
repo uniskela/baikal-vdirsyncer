@@ -17,6 +17,7 @@ import urllib.request
 
 CONFIG = Path('/bridge-config/vdirsyncer.ini')
 SECRET = Path('/run/bridge-secrets')
+STATUS_PATH = '/sync-state/'
 FEEDS = Path('/feeds')
 VDIR = '/opt/bridge-venv/bin/vdirsyncer'
 SLUG = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
@@ -40,16 +41,16 @@ def load_config(discovery=False):
     if set(cfg.sections()) != {'general', 'pair mirror', 'storage icloud', 'storage baikal'}:
         raise ValueError('Unexpected configuration sections')
     expected = {
-        ('general', 'status_path'): '/sync-state/',
+        ('general', 'status_path'): STATUS_PATH,
         ('pair mirror', 'a'): 'icloud', ('pair mirror', 'b'): 'baikal',
         ('pair mirror', 'conflict_resolution'): 'a wins', ('pair mirror', 'partial_sync'): 'revert',
         ('storage icloud', 'type'): 'caldav', ('storage icloud', 'url'): 'https://caldav.icloud.com/',
         ('storage icloud', 'read_only'): True, ('storage icloud', 'item_types'): ['VEVENT'],
-        ('storage icloud', 'password.fetch'): ['command', 'cat', '/run/bridge-secrets/icloud-password'],
+        ('storage icloud', 'password.fetch'): ['command', 'cat', str(SECRET / 'icloud-password')],
         ('storage baikal', 'type'): 'caldav', ('storage baikal', 'url'): 'http://baikal/dav.php/',
         ('storage baikal', 'username'): 'phonebox', ('storage baikal', 'auth'): 'basic',
         ('storage baikal', 'read_only'): False, ('storage baikal', 'item_types'): ['VEVENT'],
-        ('storage baikal', 'password.fetch'): ['command', 'cat', '/run/bridge-secrets/baikal-password'],
+        ('storage baikal', 'password.fetch'): ['command', 'cat', str(SECRET / 'baikal-password')],
     }
     for (s,k), v in expected.items():
         if val(s,k) != v:
@@ -77,8 +78,8 @@ def load_config(discovery=False):
     return cfg, mappings
 
 
-def run_vdir(args, config=CONFIG, timeout=None):
-    subprocess.run([VDIR, '-c', str(config), *args], check=True, timeout=timeout)
+def run_vdir(args, config=None, timeout=None, stdin=None):
+    subprocess.run([VDIR, '-c', str(config or CONFIG), *args], check=True, timeout=timeout, stdin=stdin)
 
 
 def list_calendars():
@@ -101,8 +102,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch_export(uri, password, base='http://baikal/dav.php/calendars/phonebox/'):
-    url = base + urllib.parse.quote(uri, safe='') + '/?export'
+def fetch_export(uri, password):
+    url = 'http://baikal/dav.php/calendars/phonebox/' + urllib.parse.quote(uri, safe='') + '/?export'
     auth = base64.b64encode(('phonebox:' + password).encode()).decode()
     request = urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth, 'Accept': 'text/calendar'})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())

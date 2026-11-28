@@ -7,10 +7,10 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
 import bridge
 
 CONFIG = Path('/config/baikal.yaml')
@@ -97,20 +97,16 @@ def settings():
 def alias_for(collection):
     return 'calendar-' + hashlib.sha256(collection.encode()).hexdigest()[:24]
 
-def apple_collection_url(url):
-    p = urlsplit(url)
-    return p.scheme == 'https' and p.hostname is not None and (p.hostname == 'icloud.com' or p.hostname.endswith('.icloud.com')) and not p.username and not p.password
-
 async def discover_and_create(username,password,names,local_password):
     import aiohttp
-    from vdirsyncer.storage.dav import CalDAVStorage
+    from vdirsyncer.storage.dav import BridgeCalDAVSession, CalDAVStorage
+    if CalDAVStorage.session_class is not BridgeCalDAVSession:
+        raise RuntimeError('The bridge CalDAV transport patch is required')
     async with aiohttp.TCPConnector() as connector:
-        src = dict(url=APPLE_URL,username=username,password=password,read_only=True,item_types=['VEVENT'],connector=connector)
-        dst = dict(url=LOCAL_URL,username='phonebox',password=local_password,auth='basic',connector=connector)
+        src = dict(instance_name='icloud',url=APPLE_URL,username=username,password=password,read_only=True,item_types=['VEVENT'],connector=connector)
+        dst = dict(instance_name='baikal',url=LOCAL_URL,username='phonebox',password=local_password,auth='basic',connector=connector)
         discovered = {}
         async for args in CalDAVStorage.discover(**src):
-            if not apple_collection_url(args['url']):
-                raise RuntimeError('Unexpected iCloud collection URL')
             ident = args['collection']
             if ident in discovered:
                 raise RuntimeError('Duplicate source collection ID')
@@ -154,10 +150,8 @@ def sync():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/'config'
         with path.open('w') as f: cfg.write(f)
-        # Missing collections must fail rather than prompt to create anything on Apple.
-        import subprocess
         for cmd in ('discover','sync'):
-            subprocess.run([bridge.VDIR,'-c',str(path),cmd,'mirror'],check=True,stdin=subprocess.DEVNULL,timeout=900)
+            bridge.run_vdir([cmd,'mirror'], path, timeout=900, stdin=subprocess.DEVNULL)
     # Preserve last successful feeds on sync/export failure.
     bridge.secret = lambda name: local_password
     bridge.publish(mappings)

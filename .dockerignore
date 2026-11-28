@@ -3,6 +3,8 @@
 !bridge.py
 
 !easy.py
+!dav_transport.py
+!vdirsyncer-0.21.0.patch
 
 !LICENSE
 !THIRD_PARTY_NOTICES.md

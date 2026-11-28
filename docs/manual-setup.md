@@ -46,7 +46,7 @@ Use SQLite, your timezone, a strong unique admin password, CalDAV enabled and Ba
 
 ## 3. Authorize iCloud safely
 
-At https://account.apple.com/ generate an app-specific password under Sign-In and Security. Two-factor authentication is required. Do not use your normal Apple password. For stronger isolation, use a separate Apple Account with private view-only shares of the selected calendars, where supported. The vdirsyncer read_only flag is a client-side restriction, not an Apple-side credential permission. An app-specific password is not calendar-scoped.
+At https://account.apple.com/ generate an app-specific password under Sign-In and Security. Two-factor authentication is required. Do not use your normal Apple password. For stronger isolation, use a separate Apple Account with private view-only shares of the selected calendars, where supported. The bridge enforces read-only CalDAV requests. Apple app-specific passwords can have broader access and apply to the account.
 
 ```bash
 ./init-secrets.sh
@@ -75,7 +75,7 @@ docker compose run --rm sync once
 docker compose up -d feed
 ```
 
-If discovery asks to create anything on Apple, decline and correct the mapping. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
+Discovery fails without a prompt if a mapped iCloud calendar is missing. Correct the mapping and rerun discovery. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
 
 The feed retains the last successful exports on failed sync or fetch. Files are individually atomically replaced; this is not a transactional snapshot or a backup. Removed Apple events ordinarily disappear from the replica. Investigate suspicious mass-deletion errors; never override them blindly.
 
@@ -124,6 +124,6 @@ Updates: docker compose pull then docker compose up -d --no-build. Prefer review
 
 ## Verification and limitations
 
-Run python3 -m unittest -v. Mocked tests verify the config guard, authenticated ICS export and last-good feed preservation. GitHub Actions validates Compose syntax, builds the image and checks vdirsyncer before publishing. Actual iCloud, Baïkal export, PhoneBox integration and upstream write prevention must still be verified. Base image and Python dependency tags are not fully digest/lock pinned; review before public release. Feed auth is a shared bearer token, not per-user authorization. All event details are replicated without redaction. Local DAV uses Basic auth on a private Docker network. vdirsyncer logs may contain calendar metadata. No mDNS advertisement or push updates.
+Run `python3 -m unittest -v` and `sh test-source.sh IMAGE_TAG` against a locally built image. GitHub Actions validates Compose, builds the image, runs synthetic CalDAV tests for both sync modes, and checks Baïkal-to-ICS export. Live iCloud and PhoneBox interoperability still require verification. Python transitive dependencies are unlocked. Feed auth uses a shared bearer token, and all event details are replicated without redaction. Local DAV uses Basic auth on a private Docker network. vdirsyncer logs may contain calendar metadata. No mDNS advertisement or push updates.
 
 References: [vdirsyncer iCloud](https://vdirsyncer.pimutils.org/en/stable/tutorials/icloud.html), [configuration](https://vdirsyncer.pimutils.org/en/stable/config.html), [Baïkal image](https://hub.docker.com/r/bfren/baikal), [ICS export](https://sabre.io/dav/ics-export-plugin/), [Apple app-specific passwords](https://support.apple.com/en-au/102654), [PhoneBox](https://ersinkoc.github.io/phonebox/settings/).

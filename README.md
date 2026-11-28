@@ -13,7 +13,7 @@ Subscribe to your Apple calendars from applications that accept ICS URLs without
 - Automatic Baïkal and SQLite initialization on first launch.
 - Calendar discovery by display name; no manual calendar IDs.
 - Select individual iCloud calendars or mirror all accessible calendars.
-- One-way replication via vdirsyncer, with iCloud configured as read-only.
+- One-way replication via vdirsyncer, with read-only HTTP methods enforced for iCloud.
 - Private, token-protected ICS feeds and a JSON calendar index.
 - Persistent local storage and cached feeds retained when sync fails.
 - No exposed Baïkal administration port, public iCloud sharing or external database.
@@ -174,7 +174,7 @@ python -m unittest -v
 docker compose config --quiet
 ```
 
-The GitHub Actions workflow runs unit tests, validates Compose, builds the container, smoke-tests automatic provisioning and tests local DAV and token-protected ICS delivery using synthetic data before publishing. Live iCloud behaviour, recurrence and deletion edge cases, broader platform compatibility and independent security review remain areas for further testing.
+The GitHub Actions workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning. Synthetic CalDAV tests exercise automatic and manual replication and check the methods and credential destinations observed by the fixtures. A separate test runs local Baïkal and checks token-protected ICS delivery. To run the synthetic CalDAV tests against a locally built image, use `sh test-source.sh IMAGE_TAG`. The suite uses a temporary TLS certificate and an isolated container with no external network. Live iCloud interoperability and broader platform compatibility still require verification.
 
 The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
 

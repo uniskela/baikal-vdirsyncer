@@ -19,13 +19,6 @@ class AutomaticSetupTests(unittest.TestCase):
         with patch.dict(os.environ, {**base, "ICLOUD_CALENDARS": "all"}, clear=True):
             self.assertIsNone(easy.settings()[2])
 
-    def test_collection_origin_validation(self):
-        for url in ("https://caldav.icloud.com/calendar/", "https://p01-caldav.icloud.com/calendar/"):
-            self.assertTrue(easy.apple_collection_url(url))
-        for url in ("http://caldav.icloud.com/", "https://icloud.com.example.org/",
-                    "https://example.org/icloud.com", "https://user:pass@icloud.com/"):
-            self.assertFalse(easy.apple_collection_url(url))
-
     def test_alias_is_stable_and_path_safe(self):
         alias = easy.alias_for("../../private calendar")
         self.assertRegex(alias, r"^calendar-[0-9a-f]{24}$")

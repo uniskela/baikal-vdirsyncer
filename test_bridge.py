@@ -2,6 +2,7 @@ import base64
 import http.server
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import unittest
@@ -26,6 +27,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(bridge.load_config()[1], [['personal', 'abc', 'personal']])
             p.write_text(template.replace('read_only = true', 'read_only = false'))
             with self.assertRaises(ValueError): bridge.load_config()
+            p.write_text(template.replace('[pair mirror]', '[pair mirror]\nimplicit = "create"'))
+            with self.assertRaises(ValueError): bridge.load_config()
             p.write_text(template.replace('[["personal", "abc", "personal"]]', '["from a"]'))
             with self.assertRaises(ValueError): bridge.load_config()
 
@@ -33,15 +36,20 @@ class Tests(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args): pass
             def do_GET(self):
-                if self.path != '/personal/?export' or self.headers['Authorization'] != 'Basic ' + base64.b64encode(b'phonebox:test').decode():
+                if self.path != '/dav.php/calendars/phonebox/personal/?export' or self.headers['Authorization'] != 'Basic ' + base64.b64encode(b'phonebox:test').decode():
                     self.send_error(401); return
                 self.send_response(200); self.send_header('Content-Type', 'text/calendar; charset=utf-8'); self.end_headers(); self.wfile.write(ICS)
         srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+        resolve = socket.getaddrinfo
+        def fixture_dns(host, port, *args, **kwargs):
+            self.assertEqual((host, port), ('baikal', 80))
+            return resolve('127.0.0.1', srv.server_port, *args, **kwargs)
         try:
-            base = f'http://127.0.0.1:{srv.server_port}/'
-            self.assertEqual(bridge.fetch_export('personal', 'test', base), ICS)
-            with self.assertRaises(urllib.error.HTTPError): bridge.fetch_export('personal', 'bad', base)
+            with patch('socket.getaddrinfo', side_effect=fixture_dns):
+                self.assertEqual(bridge.fetch_export('personal', 'test'), ICS)
+                with self.assertRaises(urllib.error.HTTPError):
+                    bridge.fetch_export('personal', 'bad')
         finally:
             srv.shutdown(); srv.server_close(); t.join()
 

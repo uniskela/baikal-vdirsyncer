@@ -1,0 +1,165 @@
+diff --git a/vdirsyncer/cli/discover.py b/vdirsyncer/cli/discover.py
+index 7425122..2c08804 100644
+--- a/vdirsyncer/cli/discover.py
++++ b/vdirsyncer/cli/discover.py
+@@ -13,6 +13,7 @@ from vdirsyncer import exceptions
+ 
+ from .utils import handle_collection_not_found
+ from .utils import handle_storage_init_error
++from vdirsyncer.storage.bridge_transport import DAVTransportError
+ from .utils import load_status
+ from .utils import save_status
+ from .utils import storage_class_from_config
+@@ -269,7 +270,7 @@ async def _print_collections(
+ ):
+     try:
+         discovered = await get_discovered()
+-    except exceptions.UserError:
++    except (exceptions.UserError, DAVTransportError):
+         raise
+     except Exception:
+         # Unless discovery failed due to a user-inflicted error (instanceof
+@@ -304,6 +305,8 @@ async def _print_single_collection(args, instance_name, connector):
+             connector=connector,
+         )
+         displayname = await storage.get_meta("displayname")
++    except DAVTransportError:
++        raise
+     except Exception:
+         displayname = ""
+ 
+diff --git a/vdirsyncer/cli/utils.py b/vdirsyncer/cli/utils.py
+index 2c4deed..3bc4f58 100644
+--- a/vdirsyncer/cli/utils.py
++++ b/vdirsyncer/cli/utils.py
+@@ -15,6 +15,7 @@ from vdirsyncer import BUGTRACKER_HOME
+ from vdirsyncer import DOCS_HOME
+ from vdirsyncer import exceptions
+ from vdirsyncer.storage.base import Storage
++from vdirsyncer.storage.bridge_transport import DAVTransportError
+ from vdirsyncer.sync.exceptions import IdentConflict
+ from vdirsyncer.sync.exceptions import PartialSync
+ from vdirsyncer.sync.exceptions import StorageEmpty
+@@ -75,7 +76,7 @@ def handle_cli_error(status_name=None, exc=None):
+             raise exc
+         else:
+             raise  # noqa: PLE0704
+-    except exceptions.UserError as e:
++    except (exceptions.UserError, DAVTransportError) as e:
+         cli_logger.critical(e)
+     except StorageEmpty as e:
+         cli_logger.error(
+@@ -345,6 +346,8 @@ async def handle_collection_not_found(
+     config, collection, e=None, implicit_create=False
+ ):
+     storage_name = config.get("instance_name", None)
++    if config["type"] == "caldav" and storage_name == "icloud":
++        raise DAVTransportError("Configured iCloud collection is missing")
+ 
+     cli_logger.warning(
+         "{}No collection {} found for storage {}.".format(
+diff --git a/vdirsyncer/storage/dav.py b/vdirsyncer/storage/dav.py
+index bd32095..55173d8 100644
+--- a/vdirsyncer/storage/dav.py
++++ b/vdirsyncer/storage/dav.py
+@@ -26,6 +26,8 @@ from vdirsyncer.vobject import Item
+ 
+ from .base import Storage
+ from .base import normalize_meta_value
++from .bridge_transport import BridgeDAVTransport
++from .bridge_transport import DAVTransportError
+ 
+ dav_logger = logging.getLogger(__name__)
+ 
+@@ -201,7 +203,7 @@ class Discover:
+                 f"No current-user-principal returned, re-using URL {response.url}"
+             )
+             return response.url.human_repr()
+-        return urlparse.urljoin(str(response.url), rv.text).rstrip("/") + "/"
++        return self.session.resolve_href(str(response.url), rv.text).rstrip("/") + "/"
+ 
+     async def find_home(self):
+         url = await self.find_principal()
+@@ -216,7 +218,7 @@ class Discover:
+         rv = root.find(".//" + self._homeset_tag + "/{DAV:}href")
+         if rv is None:
+             raise InvalidXMLResponse("Couldn't find home-set.")
+-        return urlparse.urljoin(str(response.url), rv.text).rstrip("/") + "/"
++        return self.session.resolve_href(str(response.url), rv.text).rstrip("/") + "/"
+ 
+     async def find_collections(self):
+         rv = None
+@@ -261,7 +263,7 @@ class Discover:
+             href = response.find("{DAV:}href")
+             if href is None:
+                 raise InvalidXMLResponse("Missing href tag for collection props.")
+-            href = urlparse.urljoin(str(r.url), href.text)
++            href = self.session.resolve_href(str(r.url), href.text)
+             if href not in done:
+                 done.add(href)
+                 yield {"href": href}
+@@ -392,6 +394,9 @@ class DAVSession:
+         self.url = url.rstrip("/") + "/"
+         self.connector = connector
+ 
++    def resolve_href(self, base, href):
++        return urlparse.urljoin(base, href)
++
+     @cached_property
+     def parsed_url(self):
+         return urlparse.urlparse(self.url)
+@@ -710,12 +715,16 @@ class DAVStorage(Storage):
+ 
+         root = _parse_xml(await response.content.read())
+ 
++        self._validate_meta_hrefs(root)
+         for prop in root.findall(".//" + xpath):
+             text = normalize_meta_value(getattr(prop, "text", None))
+             if text:
+                 return text
+         return None
+ 
++    def _validate_meta_hrefs(self, root):
++        pass
++
+     async def set_meta(self, key, value):
+         try:
+             tagname, namespace = self._property_table[key]
+@@ -757,11 +766,16 @@ class DAVStorage(Storage):
+         # a PROPFIND to see if the value got actually set.
+ 
+ 
++class BridgeCalDAVSession(BridgeDAVTransport, DAVSession):
++    pass
++
++
+ class CalDAVStorage(DAVStorage):
+     storage_name = "caldav"
+     fileext = ".ics"
+     item_mimetype = "text/calendar"
+     discovery_class = CalDiscover
++    session_class = BridgeCalDAVSession
+ 
+     start_date = None
+     end_date = None
+@@ -812,6 +826,20 @@ class CalDAVStorage(DAVStorage):
+                 else end_date
+             )
+ 
++    @classmethod
++    async def create_collection(cls, collection, **kwargs):
++        if kwargs.get("instance_name") != "baikal":
++            raise DAVTransportError("Only Baïkal collections may be created")
++        return await super().create_collection(collection, **kwargs)
++
++    def _normalize_href(self, href):
++        self.session.resolve_href(self.session.url, href, discovery=False)
++        return super()._normalize_href(href)
++
++    def _validate_meta_hrefs(self, root):
++        for href in root.findall(".//{DAV:}response/{DAV:}href"):
++            self.session.resolve_href(self.session.url, href.text, discovery=False)
++
+     @staticmethod
+     def _get_list_filters(components, start, end):
+         if components:

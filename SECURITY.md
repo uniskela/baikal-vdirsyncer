@@ -18,4 +18,6 @@ Please report potential vulnerabilities privately through GitHub's private vulne
 - Test against a disposable calendar before using important data. Do not bypass vdirsyncer's deletion safeguards.
 - Review upstream dependencies, licences and container changes before distributing or deploying updates.
 
-The Apple-side credential is not scoped to read-only access by this bridge. The project relies on vdirsyncer's read-only source configuration; independent security review is still outstanding.
+The bridge enforces read-only access in its CalDAV transport. iCloud requests can use only `GET`, `HEAD`, `OPTIONS`, `PROPFIND` and `REPORT`. A missing configured iCloud collection aborts without a creation prompt. The app-specific password itself may have broader permissions on Apple's servers.
+
+The transport sends Apple credentials only over verified HTTPS on port 443 to `caldav.icloud.com` and numbered `pN-caldav.icloud.com` shards. DAV links may delegate from the bootstrap host to an approved shard. Redirects must stay on the same scheme, host and port. Baïkal credentials stay on the private Compose origin `http://baikal:80`. The CalDAV transport and ICS exporter ignore environment proxies, and the exporter rejects all redirects.
