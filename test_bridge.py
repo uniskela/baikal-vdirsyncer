@@ -1,0 +1,60 @@
+import base64
+import http.server
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+import bridge
+
+ICS = b'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n'
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_config_guard(self):
+        template = Path('config/vdirsyncer.example.ini').read_text().replace('REPLACE_APPLE_ACCOUNT_EMAIL', 'test@example.invalid').replace('REPLACE_ICLOUD_COLLECTION_ID', 'abc')
+        p = self.dir / 'config'
+        with patch.object(bridge, 'CONFIG', p):
+            p.write_text(template)
+            self.assertEqual(bridge.load_config()[1], [['personal', 'abc', 'personal']])
+            p.write_text(template.replace('read_only = true', 'read_only = false'))
+            with self.assertRaises(ValueError): bridge.load_config()
+            p.write_text(template.replace('[["personal", "abc", "personal"]]', '["from a"]'))
+            with self.assertRaises(ValueError): bridge.load_config()
+
+    def test_export_auth_and_ics(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path != '/personal/?export' or self.headers['Authorization'] != 'Basic ' + base64.b64encode(b'phonebox:test').decode():
+                    self.send_error(401); return
+                self.send_response(200); self.send_header('Content-Type', 'text/calendar; charset=utf-8'); self.end_headers(); self.wfile.write(ICS)
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+        try:
+            base = f'http://127.0.0.1:{srv.server_port}/'
+            self.assertEqual(bridge.fetch_export('personal', 'test', base), ICS)
+            with self.assertRaises(urllib.error.HTTPError): bridge.fetch_export('personal', 'bad', base)
+        finally:
+            srv.shutdown(); srv.server_close(); t.join()
+
+    def test_failed_export_keeps_old_feeds(self):
+        old = self.dir / 'personal.ics'; old.write_bytes(b'old')
+        mappings = [['personal','a','personal'],['work','b','work']]
+        with patch.object(bridge, 'FEEDS', self.dir), patch.object(bridge, 'secret', return_value='test'), patch.object(bridge, 'fetch_export', side_effect=[ICS, ValueError('fail')]):
+            with self.assertRaises(ValueError): bridge.publish(mappings)
+            self.assertEqual(old.read_bytes(), b'old')
+            self.assertEqual(list(self.dir.iterdir()), [old])
+        with patch.object(bridge, 'FEEDS', self.dir), patch.object(bridge, 'secret', return_value='test'), patch.object(bridge, 'fetch_export', return_value=ICS):
+            bridge.publish(mappings)
+            self.assertEqual(old.read_bytes(), ICS)
+            self.assertEqual((self.dir/'work.ics').read_bytes(), ICS)
+
+if __name__ == '__main__': unittest.main()

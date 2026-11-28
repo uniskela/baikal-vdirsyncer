@@ -1,0 +1,11 @@
+FROM bfren/baikal:baikal0.13.0-3.0.5
+USER root
+RUN apk add --no-cache python3 py3-pip ca-certificates \
+    && apk add --no-cache --virtual .python-build build-base python3-dev libffi-dev libxml2-dev libxslt-dev openssl-dev cargo \
+    && apk add --no-cache libffi libxml2 libxslt \
+    && python3 -m venv /opt/bridge-venv \
+    && /opt/bridge-venv/bin/pip install --no-cache-dir 'vdirsyncer==0.21.0' \
+    && /opt/bridge-venv/bin/vdirsyncer --version \
+    && apk del .python-build
+COPY bridge.py /opt/bridge/bridge.py
+# Retain upstream Baikal entrypoint for the baikal service.

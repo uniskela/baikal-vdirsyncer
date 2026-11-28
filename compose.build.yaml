@@ -1,0 +1,8 @@
+services:
+  baikal:
+    build: .
+    pull_policy: never
+  sync:
+    pull_policy: never
+  feed:
+    pull_policy: never
