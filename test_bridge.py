@@ -3,12 +3,14 @@ import http.server
 import json
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
 import urllib.request
+import venv
 import bridge
 
 ICS = b'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n'
@@ -18,6 +20,27 @@ class Tests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
+
+    def test_vdir_child_rejects_missing_and_incompatible_package(self):
+        venv.create(self.dir, with_pip=False)
+        python = self.dir / 'bin' / 'python'
+        purelib = subprocess.check_output(
+            [str(python), '-IB', '-c', "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True, timeout=15,
+        ).strip()
+        package = Path(purelib) / 'vdirsyncer'
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                if installed:
+                    (package / 'storage').mkdir(parents=True)
+                    (package / '__init__.py').touch()
+                    (package / 'storage' / 'bridge_transport.py').touch()
+                result = subprocess.run(
+                    [str(python), '-IB', bridge.__file__, '_vdir', '--version'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Required patched vdirsyncer is missing or incompatible', result.stderr)
 
     def test_config_guard(self):
         template = Path('config/vdirsyncer.example.ini').read_text().replace('REPLACE_APPLE_ACCOUNT_EMAIL', 'test@example.invalid').replace('REPLACE_ICLOUD_COLLECTION_ID', 'abc')

@@ -2,14 +2,17 @@
 """One-way sync and cached private ICS endpoint. No Apple credentials in feed role."""
 import base64
 import configparser
+import hashlib
 import hmac
 import http.server
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.parse
@@ -19,7 +22,7 @@ CONFIG = Path('/bridge-config/vdirsyncer.ini')
 SECRET = Path('/run/bridge-secrets')
 STATUS_PATH = '/sync-state/'
 FEEDS = Path('/feeds')
-VDIR = '/opt/bridge-venv/bin/vdirsyncer'
+VDIRSYNCER_SOURCE_SHA256 = '705e0135fc5db4d5e417faef812d2299ece83c873ab617ef05681efead3a541a'
 SLUG = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 MAX_BYTES = 32 * 1024 * 1024
@@ -78,8 +81,31 @@ def load_config(discovery=False):
     return cfg, mappings
 
 
+def require_patched_vdirsyncer():
+    # Digest of the 0.21.0 wheel's Python sources after applying the bridge patch.
+    package = Path(sysconfig.get_path('purelib')) / 'vdirsyncer'
+    spec = find_spec('vdirsyncer')
+    error = 'Required patched vdirsyncer is missing or incompatible'
+    if spec is None or spec.origin != str(package / '__init__.py'):
+        raise RuntimeError(error)
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(package.rglob('*')):
+            if path.is_dir():
+                continue
+            if not path.is_file() or path.suffix != '.py':
+                raise RuntimeError(error)
+            digest.update(path.relative_to(package).as_posix().encode() + b'\0')
+            digest.update(path.read_bytes() + b'\0')
+    except OSError:
+        raise RuntimeError(error) from None
+    if digest.hexdigest() != VDIRSYNCER_SOURCE_SHA256:
+        raise RuntimeError(error)
+
+
 def run_vdir(args, config=None, timeout=None, stdin=None):
-    subprocess.run([VDIR, '-c', str(config or CONFIG), *args], check=True, timeout=timeout, stdin=stdin)
+    command = [sys.executable, '-IB', str(Path(__file__).resolve()), '_vdir', '-c', str(config or CONFIG), *args]
+    subprocess.run(command, check=True, timeout=timeout, stdin=stdin)
 
 
 def list_calendars():
@@ -211,4 +237,12 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['_vdir']:
+        try:
+            require_patched_vdirsyncer()
+        except RuntimeError as e:
+            raise SystemExit(str(e)) from None
+        from vdirsyncer.cli import app
+        app(args=sys.argv[2:], prog_name='vdirsyncer')
+    else:
+        main()

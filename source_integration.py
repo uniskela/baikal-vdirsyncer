@@ -278,8 +278,7 @@ class SourceIntegration(unittest.TestCase):
         self.config = config
         for obj, values in (
             (bridge, dict(FEEDS=self.feeds, CONFIG=config, SECRET=self.secrets,
-                          STATUS_PATH=f"{self.status}/", secret=bridge.secret,
-                          VDIR=str(Path(sys.executable).with_name("vdirsyncer")))),
+                          STATUS_PATH=f"{self.status}/", secret=bridge.secret)),
             (easy, dict(STATE=self.status, LOCAL=local_secret)),
         ):
             p = patch.multiple(obj, **values)
@@ -307,7 +306,7 @@ class SourceIntegration(unittest.TestCase):
             self.assertNotIn("BEGIN:VCALENDAR", result.stdout)
 
     def command(self, mode, command="sync"):
-        # The bridge spawns the actual vdirsyncer console script. Capture its output
+        # The bridge spawns the verified vdirsyncer CLI. Capture its output
         # and offer "yes" to manual discovery to detect the old source-creation prompt.
         run = subprocess.run
 
@@ -476,7 +475,7 @@ class SourceIntegration(unittest.TestCase):
         cache.write_text(json.dumps(cached))
         with self.assertRaises(subprocess.CalledProcessError):
             self.command("manual")
-        self.assertIn("CalDAV origin rejected", self.cli[-1].stdout)
+        self.assertIn("Invalid discovery cache", self.cli[-1].stdout)
         cache.write_text(original)
         self.dav.item_href = SINK + "/dav-item.ics"
         with self.assertRaises(subprocess.CalledProcessError):
@@ -489,6 +488,70 @@ class SourceIntegration(unittest.TestCase):
         self.assertIn("CalDAV origin rejected", self.cli[-1].stdout)
         self.assertTrue(any(method == "PUT" and payload for method, _, _, payload in self.dav.records["local"]))
         self.assertEqual(list(self.feeds.iterdir()), [])
+
+    def test_manual_cache_rejects_untrusted_fields_on_both_sides(self):
+        self.dav.local[LOCAL_HOME + "personal/"] = {}
+        self.seed("cache", "Synthetic cache compatibility")
+        self.command("manual", "discover")
+        self.command("manual")
+        cache = self.status / "mirror.collections"
+        original = cache.read_text()
+        item_state = {p.name: p.read_bytes() for p in self.status.glob("mirror/*.items")}
+        self.assertTrue(item_state)
+        output = (self.feeds / "personal.ics").read_bytes()
+        self.assertIn(b"Synthetic cache compatibility", output)
+        before = {name: list(rows) for name, rows in self.dav.records.items()}
+        for side, other_role in enumerate(("baikal", "icloud")):
+            invalid = {
+                "instance_name": other_role, "type": "filesystem", "username": "unexpected",
+                "password": "unexpected", "auth": "digest", "verify": False, "read_only": False,
+                "collection": "unmapped", "url": SINK + "/unmapped/",
+            }
+            for field, value in invalid.items():
+                with self.subTest(side=side, field=field):
+                    cached = json.loads(original)
+                    cached["collections"][0][1][side][field] = value
+                    cache.write_text(json.dumps(cached))
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.command("manual")
+                    self.assertIn("Invalid discovery cache", self.cli[-1].stdout)
+                    self.assertEqual(self.dav.records, before)
+        self.assertEqual({p.name: p.read_bytes() for p in self.status.glob("mirror/*.items")}, item_state)
+        self.assertEqual((self.feeds / "personal.ics").read_bytes(), output)
+        cache.write_text(original)
+        self.command("manual")
+
+    def test_automatic_cache_rejects_untrusted_fields_before_sync(self):
+        self.seed("cache", "Synthetic automatic cache")
+        self.command("auto")
+        cache = self.status / "mirror.collections"
+        item_state = {p.name: p.read_bytes() for p in self.status.glob("mirror/*.items")}
+        feeds = {p.name: p.read_bytes() for p in self.feeds.iterdir()}
+        self.assertTrue(item_state)
+        self.assertIn(f'{easy.alias_for("source")}.ics', feeds)
+        run = bridge.run_vdir
+
+        for side, other_role in enumerate(("baikal", "icloud")):
+            with self.subTest(side=side):
+                def alter_cache(args, *positional, **kwargs):
+                    if args[0] != "sync":
+                        return run(args, *positional, **kwargs)
+                    cached = json.loads(cache.read_text())
+                    cached["collections"][0][1][side]["instance_name"] = other_role
+                    cache.write_text(json.dumps(cached))
+                    before = {name: list(rows) for name, rows in self.dav.records.items()}
+                    try:
+                        return run(args, *positional, **kwargs)
+                    finally:
+                        self.assertEqual(self.dav.records, before)
+
+                with patch.object(bridge, "run_vdir", side_effect=alter_cache):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.command("auto")
+                self.assertIn("Invalid discovery cache", self.cli[-1].stdout)
+                self.assertEqual({p.name: p.read_bytes() for p in self.status.glob("mirror/*.items")}, item_state)
+                self.assertEqual({p.name: p.read_bytes() for p in self.feeds.iterdir()}, feeds)
+        self.command("auto")
 
     def test_direct_transport_guards_before_io(self):
         async def exercise():

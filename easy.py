@@ -98,10 +98,9 @@ def alias_for(collection):
     return 'calendar-' + hashlib.sha256(collection.encode()).hexdigest()[:24]
 
 async def discover_and_create(username,password,names,local_password):
+    bridge.require_patched_vdirsyncer()
     import aiohttp
-    from vdirsyncer.storage.dav import BridgeCalDAVSession, CalDAVStorage
-    if CalDAVStorage.session_class is not BridgeCalDAVSession:
-        raise RuntimeError('The bridge CalDAV transport patch is required')
+    from vdirsyncer.storage.dav import CalDAVStorage
     async with aiohttp.TCPConnector() as connector:
         src = dict(instance_name='icloud',url=APPLE_URL,username=username,password=password,read_only=True,item_types=['VEVENT'],connector=connector)
         dst = dict(instance_name='baikal',url=LOCAL_URL,username='phonebox',password=local_password,auth='basic',connector=connector)

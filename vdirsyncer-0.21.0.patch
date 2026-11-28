@@ -1,16 +1,78 @@
 diff --git a/vdirsyncer/cli/discover.py b/vdirsyncer/cli/discover.py
-index 7425122..2c08804 100644
+index 7425122..d6c6989 100644
 --- a/vdirsyncer/cli/discover.py
 +++ b/vdirsyncer/cli/discover.py
-@@ -13,6 +13,7 @@ from vdirsyncer import exceptions
+@@ -10,6 +10,10 @@ import aiohttp
+ import aiostream
+ 
+ from vdirsyncer import exceptions
++from vdirsyncer.storage.bridge_transport import DAVTransportError
++from vdirsyncer.storage.bridge_transport import parse_url
++from vdirsyncer.storage.dav import BridgeCalDAVSession
++from vdirsyncer.storage.dav import CalDiscover
  
  from .utils import handle_collection_not_found
  from .utils import handle_storage_init_error
-+from vdirsyncer.storage.bridge_transport import DAVTransportError
- from .utils import load_status
- from .utils import save_status
- from .utils import storage_class_from_config
-@@ -269,7 +270,7 @@ async def _print_collections(
+@@ -62,9 +66,7 @@ async def collections_for_pair(
+         rv = load_status(status_path, pair.name, data_type="collections")
+         if rv and rv.get("cache_key", None) == cache_key:
+             return list(
+-                _expand_collections_cache(
+-                    rv["collections"], pair.config_a, pair.config_b
+-                )
++                _expand_collections_cache(rv.get("collections"), pair)
+             )
+         if rv:
+             raise exceptions.UserError(
+@@ -152,15 +154,38 @@ def _compress_collections_cache(collections, config_a, config_b):
+         yield name, (deduplicate(a, config_a), deduplicate(b, config_b))
+ 
+ 
+-def _expand_collections_cache(collections, config_a, config_b):
+-    for name, (a_delta, b_delta) in collections:
+-        a = dict(config_a)
+-        a.update(a_delta)
+-
+-        b = dict(config_b)
+-        b.update(b_delta)
+-
+-        yield name, (a, b)
++def _expand_collections_cache(collections, pair):
++    error = "Invalid discovery cache; run vdirsyncer discover again"
++    try:
++        expected = {alias: (a, b) for alias, a, b in pair.collections}
++        if not isinstance(collections, list) or len(collections) != len(expected):
++            raise ValueError
++        for alias, (a_delta, b_delta) in collections:
++            a_collection, b_collection = expected.pop(alias)
++            yield alias, (
++                _restore_collection(pair.config_a, a_delta, a_collection),
++                _restore_collection(pair.config_b, b_delta, b_collection),
++            )
++    except (DAVTransportError, KeyError, TypeError, ValueError):
++        raise DAVTransportError(error) from None
++
++
++def _restore_collection(config, cached, collection):
++    if not isinstance(cached, dict) or set(cached) != {"collection", "url"}:
++        raise ValueError
++    href = cached["url"]
++    if cached["collection"] != collection or not isinstance(href, str):
++        raise ValueError
++    url = parse_url(href)
++    if not url.scheme or not url.is_absolute() or not url.raw_path.rstrip("/") or url.query_string:
++        raise ValueError
++    session = BridgeCalDAVSession(
++        config["url"], connector=None, instance_name=config["instance_name"]
++    )
++    validated = session.resolve_href(config["url"], href)
++    if CalDiscover._get_collection_from_url(validated) != collection:
++        raise ValueError
++    return dict(config, collection=collection, url=validated)
+ 
+ 
+ class DiscoverResult:
+@@ -269,7 +294,7 @@ async def _print_collections(
  ):
      try:
          discovered = await get_discovered()
@@ -19,7 +81,7 @@ index 7425122..2c08804 100644
          raise
      except Exception:
          # Unless discovery failed due to a user-inflicted error (instanceof
-@@ -304,6 +305,8 @@ async def _print_single_collection(args, instance_name, connector):
+@@ -304,6 +329,8 @@ async def _print_single_collection(args, instance_name, connector):
              connector=connector,
          )
          displayname = await storage.get_meta("displayname")

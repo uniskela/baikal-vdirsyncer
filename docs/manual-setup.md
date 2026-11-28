@@ -75,7 +75,7 @@ docker compose run --rm sync once
 docker compose up -d feed
 ```
 
-Discovery fails without a prompt if a mapped iCloud calendar is missing. Correct the mapping and rerun discovery. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
+Discovery fails without a prompt if a mapped iCloud calendar is missing. Correct the mapping and rerun discovery. If sync reports an invalid discovery cache, rerun discovery to refresh the cache and keep the existing item synchronization state. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
 
 The feed retains the last successful exports on failed sync or fetch. Files are individually atomically replaced; this is not a transactional snapshot or a backup. Removed Apple events ordinarily disappear from the replica. Investigate suspicious mass-deletion errors; never override them blindly.
 

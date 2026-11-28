@@ -16,4 +16,4 @@ docker run --rm --network none \
   -v "$fixtures:/fixtures:ro" \
   -v "$PWD/source_integration.py:/tests/source_integration.py:ro" \
   -v "$PWD/config/vdirsyncer.example.ini:/tests/config/vdirsyncer.example.ini:ro" \
-  --entrypoint /opt/bridge-venv/bin/python "$1" /tests/source_integration.py
+  --entrypoint /opt/bridge-venv/bin/python "$1" -B /tests/source_integration.py
