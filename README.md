@@ -1,158 +1,193 @@
-# Baïkal + vdirsyncer — private iCloud calendar bridge
+# Baïkal + vdirsyncer
 
-## Quick start (experimental)
+**Self-hosted iCloud Calendar to private iCal (ICS) feeds, deployed with Docker Compose.**
 
-No manual Baïkal wizard, local account, configuration files or calendar IDs are required. The default [compose.yaml](compose.yaml) uses the private GHCR image and automatically provisions a new dedicated Baïkal database and random local credentials. It has no published admin/DAV port.
+[![Docker build](https://github.com/uniskela/baikal-vdirsyncer/actions/workflows/docker.yml/badge.svg)](https://github.com/uniskela/baikal-vdirsyncer/actions/workflows/docker.yml)
 
-1. Generate an Apple app-specific password at https://account.apple.com/ (two-factor authentication required). Prefer a separate Apple account with view-only calendar shares.
-2. Authenticate your Docker host to GHCR (a classic PAT with read:packages and package access).
-3. Save compose.yaml and create a local .env (never commit it):
+Subscribe to your Apple calendars from applications that accept ICS URLs without enabling public iCloud calendar sharing. Designed for trusted home networks, self-hosted dashboards and applications such as [PhoneBox](https://github.com/ersinkoc/phonebox).
 
-```env
+> Early-stage project. The initial Docker builds have passed and the maintainer has successfully deployed and used the iCloud-to-ICS integration with PhoneBox. Broader compatibility and security testing are ongoing.
+
+## Features
+
+- Automatic Baïkal and SQLite initialization on first launch.
+- Calendar discovery by display name; no manual calendar IDs.
+- Select individual iCloud calendars or mirror all accessible calendars.
+- One-way replication via vdirsyncer, with iCloud configured as read-only.
+- Private, token-protected ICS feeds and a JSON calendar index.
+- Persistent local storage and cached feeds retained when sync fails.
+- No exposed Baïkal administration port, public iCloud sharing or external database.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[iCloud Calendar] -->|CalDAV over HTTPS| B[vdirsyncer]
+    B -->|One-way sync| C[Baïkal / SQLite]
+    C --> D[Private ICS feed server]
+    D --> E[PhoneBox / ICS clients]
+```
+
+The Compose stack includes a one-time setup service and three long-running services: Baïkal, sync worker and feed server. All use the same Linux AMD64 container image.
+
+## Quick start
+
+### 1. Create an Apple app-specific password
+
+Sign in at [account.apple.com](https://account.apple.com/) and select **Sign-In and Security → App-Specific Passwords**. Create a password for this bridge. Two-factor authentication is required.
+
+For stronger isolation, consider a separate Apple Account with view-only shares of only the calendars you want to replicate.
+
+### 2. Configure Docker Compose
+
+Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted AMD64 host, and outbound HTTPS access to iCloud.
+
+Download [compose.yaml](compose.yaml) into a directory on your Docker host. Create a file named `.env` beside it:
+
+```dotenv
 ICLOUD_USERNAME=your-apple-email@example.com
 ICLOUD_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx
-ICLOUD_CALENDARS='["Personal"]'
+ICLOUD_CALENDARS='["Personal","Work"]'
 FEED_BIND=127.0.0.1
 ```
 
-Use exact calendar display names, or deliberately set ICLOUD_CALENDARS=all to mirror all calendars accessible to this account. Start with a disposable calendar. Names must be unique. Docker administrators can inspect the sync container's environment, so keep this host trusted. Use the Docker host's reserved LAN IP for FEED_BIND only if needed and restrict network access; use internal HTTPS or an encrypted tunnel. Never expose publicly.
+Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file.
+
+The GHCR package is currently private pending public distribution review. Authorized users can authenticate with a GitHub classic personal access token with `read:packages` and access to the package before pulling. Once the package is public, no GHCR login will be needed.
+
+Alternatively, with a checkout of the repository, build the image locally using the same tag referenced by Compose:
+
+```bash
+docker build -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
+docker compose up -d --pull never
+```
+
+### 3. Start the stack
+
+For the prebuilt image:
 
 ```bash
 docker compose up -d
+```
+
+Portainer and similar Compose managers can use the same Compose file and environment variables. Private registry access must be configured when required.
+
+Baïkal's database, local credentials and feed token are created automatically. Check initialization and synchronization:
+
+```bash
 docker compose logs --tail=50 setup sync
+```
+
+A successful sync reports `Sync succeeded: N calendar(s)`.
+
+### 4. Get your ICS subscription URLs
+
+Retrieve the generated token privately:
+
+```bash
 docker compose exec feed cat /feed-secrets/feed-token
 ```
 
-Open http://DOCKER_HOST:8090/ical/YOUR_TOKEN/index.json (use localhost for the default bind). It lists calendar names and filenames after the first successful sync. Add http://DOCKER_HOST:8090/ical/YOUR_TOKEN/FILENAME to PhoneBox. Treat the whole URL as a password.
-
-The sync worker discovers calendars, creates missing **local** collections, syncs one-way with read_only=true on Apple, and publishes read-only cached feeds every five minutes after each completed run. App-specific credentials are not Apple-side read-only; use a view-only shared account for stronger protection. On errors last good feeds can remain visible. Stop feed access before changing privacy selections; stale local Baïkal data/backups need separate removal. The automatic deployment uses separate volumes from the old manual deployment and does not migrate existing installations. This is new, experimental provisioning; live iCloud and PhoneBox integration still needs verification. Do not override deletion safeguards or use down -v unless deliberately deleting the entire local replica.
-
-## Advanced/manual installation
-
-The original manual deployment is retained as compose.manual.yaml. All commands in the manual instructions below assume you copy it to compose.yaml in a **separate** project directory. Do not mix the automatic and manual installations.
-
-
-**Experimental, not yet validated with live iCloud.** One Linux AMD64 image used in three Compose services: Baïkal, one-way vdirsyncer worker and a cached read-only ICS server. No public iCloud sharing is required. PhoneBox and other ICS consumers only receive the feed URL, not Apple credentials.
-
-## 1. Deploy
-
-Run on a trusted Linux Docker host (Docker Compose v2, Bash, Python 3). Windows users can manage it using PowerShell SSH; Docker Desktop users can use WSL2 with Linux containers. Keep runtime credentials on the host only.
-
-Clone this private repository using authenticated Git or SSH. Authenticate to GHCR with a classic GitHub PAT with read:packages and access to the package:
-
-```bash
-git clone git@github.com:uniskela/baikal-vdirsyncer.git
-cd baikal-vdirsyncer
-read -rsp "GHCR token: " CR_PAT; echo
-printf '%s' "$CR_PAT" | docker login ghcr.io -u uniskela --password-stdin
-unset CR_PAT
-cp -n .env.example .env
-cp -n config/vdirsyncer.example.ini config/vdirsyncer.ini
-docker compose pull
-docker compose up -d baikal
-```
-
-Alternatively build locally (set BRIDGE_IMAGE=local/baikal-vdirsyncer:dev in .env):
-
-```bash
-docker compose -f compose.yaml -f compose.build.yaml build baikal
-docker compose -f compose.yaml -f compose.build.yaml up -d baikal
-```
-
-For local builds use both Compose files for subsequent commands too.
-
-Baïkal's admin port and the feed port initially bind to localhost. From Windows PowerShell, tunnel to the Linux Docker host:
-
-```powershell
-ssh -N -L 8088:127.0.0.1:8088 -L 8090:127.0.0.1:8090 YOUR_USER@DOCKER_HOST_IP
-```
-
-Open http://127.0.0.1:8088/admin/ and keep the tunnel running.
-
-## 2. Set up Baïkal
-
-Use SQLite, your timezone, a strong unique admin password, CalDAV enabled and Basic DAV authentication. Disable CardDAV if available. Create a dedicated user named phonebox with a different password. Create an empty calendar with URI personal (not just its display name); create additional empty calendars for each approved mapping. Never expose the admin/DAV port to the LAN or internet. Do not attach editing clients or configure SMTP.
-
-## 3. Authorize iCloud safely
-
-At https://account.apple.com/ generate an app-specific password under Sign-In and Security. Two-factor authentication is required. Do not use your normal Apple password. For stronger isolation, use a separate Apple Account with private view-only shares of the selected calendars, where supported. The vdirsyncer read_only flag is a client-side restriction, not an Apple-side credential permission. An app-specific password is not calendar-scoped.
-
-```bash
-./init-secrets.sh
-nano config/vdirsyncer.ini
-```
-
-Enter the app-specific password and Baïkal phonebox user's password in the prompts. Enter your Apple Account email in the local config. Keep read_only = true, conflict_resolution = "a wins", partial_sync = "revert". The wrapper rejects unexpected settings. Secret files are excluded from Git and Docker build context, protected by local permissions but not encrypted at rest. Never send or commit them. Back up your calendars independently.
-
-## 4. Select calendars and test
-
-```bash
-docker compose run --rm sync list
-```
-
-This uses an ephemeral filesystem target to discover IDs, without synchronizing events into Baïkal. Accept temporary directory creation if necessary. Edit the collections line of the local config with the actual IDs and Baïkal URIs:
-
-```ini
-collections = [["personal", "ACTUAL_ICLOUD_ID", "personal"], ["work", "OTHER_ICLOUD_ID", "work"]]
-```
-
-Create each corresponding empty Baïkal calendar first. Start with a disposable iCloud calendar. Keep the scheduled sync stopped during manual discovery or sync.
-
-```bash
-docker compose run --rm sync discover
-docker compose run --rm sync once
-docker compose up -d feed
-```
-
-If discovery asks to create anything on Apple, decline and correct the mapping. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
-
-The feed retains the last successful exports on failed sync or fetch. Files are individually atomically replaced; this is not a transactional snapshot or a backup. Removed Apple events ordinarily disappear from the replica. Investigate suspicious mass-deletion errors; never override them blindly.
-
-```bash
-docker compose up -d sync
-docker compose logs --tail=50 sync
-```
-
-The worker syncs immediately, then waits 300 seconds after each run. Monitor success timestamps; feeds can become stale.
-
-## 5. PhoneBox
-
-Retrieve the token privately using cat secrets/feed-token. With the SSH tunnel connected, add this URL under PhoneBox desktop settings (http://127.0.0.1:8765), General > Calendars, then add an Agenda widget:
+Open this URL in your browser (replace the placeholder token):
 
 ```text
-http://127.0.0.1:8090/ical/YOUR_TOKEN/personal.ics
+http://127.0.0.1:8090/ical/YOUR_TOKEN/index.json
 ```
 
-The token grants access to every published calendar with a known alias. Treat the entire URL as a password. Do not publish it or include it in proxy access logs or screenshots. PhoneBox may refresh on its own schedule.
+The index is available after the first successful sync and contains entries like:
 
-For permanent LAN access, set FEED_BIND in .env to the Docker host's reserved LAN IPv4 (not 0.0.0.0), then run docker compose up -d --force-recreate feed. Restrict TCP 8090 to the trusted client or proxy via Docker-aware firewall/VLAN ACLs; Docker port mappings may bypass normal UFW rules. Prefer HTTPS via an internal reverse proxy with a trusted certificate, or Tailscale Serve with appropriate tailnet restrictions (not Funnel). If the proxy is in Docker on the same host, share a dedicated network with the feed only. Disable or redact proxy logs containing URLs. Do not set up router port forwards, public Cloudflare Tunnels, or public proxy routes. Plain HTTP exposes both events and token to network observers.
-
-## 6. Maintenance
-
-```bash
-docker compose ps
-docker compose logs --tail=100 sync
-docker compose stop sync
-docker compose run --rm sync once
-docker compose up -d sync
+```json
+[
+  {
+    "name": "Personal",
+    "file": "calendar-0123456789abcdef01234567.ics"
+  }
+]
 ```
 
-Stop the worker before changing mappings and rerun discovery. Do not reuse aliases for different calendars without a clean migration. When removing a calendar for privacy, stop the feed first: replicas and stale caches remain until removed. After removal from mappings, successful publication removes old feed files, but Baïkal data and backups still need separate cleanup.
+Append the returned filename to the same base URL:
 
-Rotate a leaked feed token:
+```text
+http://127.0.0.1:8090/ical/YOUR_TOKEN/calendar-0123456789abcdef01234567.ics
+```
+
+In PhoneBox, open **Settings → General → Calendars**, add the subscription URL and add an Agenda widget. Other ICS-compatible applications can use the same URL.
+
+The default address is accessible only on the Docker host. For a remote host, use an SSH tunnel or configure trusted internal network access as described below.
+
+## Configuration
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `ICLOUD_USERNAME` | Yes | Apple Account email address. |
+| `ICLOUD_APP_PASSWORD` | Yes | App-specific password, not your normal Apple password. |
+| `ICLOUD_CALENDARS` | Yes | JSON array of unique calendar names, or the literal `all`. |
+| `FEED_BIND` | No | Host IP address to bind port 8090 to. Defaults to `127.0.0.1`. |
+
+The worker waits 300 seconds after each completed sync. The feed server listens on port 8090; the calendar application's refresh interval is independent. The current Compose file sets the Baïkal timezone to Australia/Sydney and the sync interval to 300 seconds; change those service environment values if needed.
+
+## Internal network access
+
+Set `FEED_BIND` to your Docker host's reserved LAN IP only when remote clients need access. Recreate the feed service:
 
 ```bash
-umask 077
-python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > secrets/feed-token
 docker compose up -d --force-recreate feed
 ```
 
-Revoke the Apple app-specific password if compromised, and stop the feed as cached data remains. Recreate services after changing secret files. Back up config, secrets, baikal_config, baikal_data and sync_state securely; stop Baïkal and sync for consistent SQLite backups. Never use docker compose down -v unless intentionally deleting all volumes.
+Use that host IP instead of localhost in your subscription URLs. Restrict access with Docker-aware firewall rules or network ACLs. Prefer internal HTTPS with a trusted certificate, or an encrypted tunnel such as Tailscale Serve restricted to authorized devices. Do not use router port forwarding, public tunnels or Tailscale Funnel. Plain HTTP exposes calendar data and the token to network observers.
 
-Updates: docker compose pull then docker compose up -d --no-build. Prefer reviewed SHA tags or image digests and do not auto-update a service holding Apple credentials.
+## Security and privacy
 
-## Verification and limitations
+- iCloud is the source of truth. The worker is configured with `read_only = true`, `conflict_resolution = "a wins"` and `partial_sync = "revert"`.
+- This is a client-side write restriction, not an Apple-enforced permission boundary. An Apple app-specific password is not limited to an individual calendar.
+- The Apple credential is supplied only to the sync service, but Docker administrators can inspect its environment. The database, calendar data and secrets are not encrypted at rest by this project.
+- The feed token is shared across published calendars. Treat the full URL like a password; do not include it in public screenshots, issue reports or proxy access logs.
+- Calendar descriptions, addresses, meeting links and other event details are replicated without redaction.
+- Sync failures can leave last-known-good feeds available. This is a cache, not a backup or a guarantee of freshness.
+- Stop the feed before removing a calendar for privacy reasons. Previously replicated data may remain in the local database and backups. Revoking an Apple password does not revoke cached feeds.
 
-Run python3 -m unittest -v. Mocked tests verify the config guard, authenticated ICS export and last-good feed preservation. GitHub Actions validates Compose syntax, builds the image and checks vdirsyncer before publishing. Actual iCloud, Baïkal export, PhoneBox integration and upstream write prevention must still be verified. Base image and Python dependency tags are not fully digest/lock pinned; review before public release. Feed auth is a shared bearer token, not per-user authorization. All event details are replicated without redaction. Local DAV uses Basic auth on a private Docker network. vdirsyncer logs may contain calendar metadata. No mDNS advertisement or push updates.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and further precautions.
 
-References: [vdirsyncer iCloud](https://vdirsyncer.pimutils.org/en/stable/tutorials/icloud.html), [configuration](https://vdirsyncer.pimutils.org/en/stable/config.html), [Baïkal image](https://hub.docker.com/r/bfren/baikal), [ICS export](https://sabre.io/dav/ics-export-plugin/), [Apple app-specific passwords](https://support.apple.com/en-au/102654), [PhoneBox](https://ersinkoc.github.io/phonebox/settings/).
+## Maintenance and troubleshooting
+
+| Problem | Action |
+| --- | --- |
+| No feeds yet | Check `docker compose logs --tail=100 setup sync`; verify credentials, exact calendar names and that the first sync succeeded. |
+| Index works on host but not another device | Check `FEED_BIND`, firewall rules and routing. Do not expose the service publicly. |
+| Calendar name missing or ambiguous | Use unique exact display names; avoid duplicate names. |
+| Events appear stale | Check the last successful sync message and the client's refresh interval. |
+| Apple account changed | Create a fresh deployment with separate volumes; account changes are intentionally refused on an existing replica. |
+
+To update after reviewing the image changes:
+
+```bash
+docker compose pull
+docker compose up -d --no-build
+```
+
+Use a reviewed image digest or commit-specific tag where possible. Back up your local configuration and volumes securely. Stop Baïkal and the sync worker for consistent SQLite backups. Never use `docker compose down -v` unless intentionally deleting the replica and credentials.
+
+## Development and contributing
+
+Bug reports, documentation improvements and pull requests are welcome. Please use sanitized test data and never include actual calendar URLs, tokens, credentials or event payloads. Run:
+
+```bash
+python -m unittest -v
+docker compose config --quiet
+```
+
+The GitHub Actions workflow runs unit tests, validates Compose, builds the container and smoke-tests automatic provisioning before publishing. Live iCloud behaviour, recurrence and deletion edge cases, broader platform compatibility and independent security review remain areas for further testing.
+
+The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
+
+## Credits and licensing
+
+This project integrates independently maintained software:
+
+- [Baïkal](https://github.com/sabre-io/Baikal) 0.13.0 — CalDAV server (GPL-2.0-or-later).
+- [bfren/docker-baikal](https://github.com/bfren/docker-baikal) — upstream container base.
+- [vdirsyncer](https://github.com/pimutils/vdirsyncer) 0.21.0 — CalDAV synchronization (BSD-3-Clause).
+- [sabre/dav](https://github.com/sabre-io/dav) — DAV server and ICS export support.
+
+Upstream software remains subject to its respective licence terms. The bridge's own licence and public container redistribution compliance are pending finalization. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.
+
