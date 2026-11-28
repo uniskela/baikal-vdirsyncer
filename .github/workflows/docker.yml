@@ -1,9 +1,19 @@
-name: Build and Publish Docker Image
+name: Build and Validate Image
+
+# This workflow builds, tests and audits the image, and stages the reviewed
+# result in the registry under an immutable, content addressed tag.
+#
+# It never publishes a version tag and never moves the latest tag. Pushing
+# to main therefore does not publish a release. Only release.yml can promote
+# an image to a version tag or to latest, and only after explicit maintainer
+# authorisation.
+#
+# Pull request runs are read-only. The staging job does not run for pull
+# requests, so pull request validation has no package write authority.
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -23,7 +33,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -39,7 +48,10 @@ jobs:
       - name: Run unit tests
         run: python3 -m unittest -v
       - name: Validate Compose
-        run: docker compose config --quiet
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.manual.yaml config --quiet
+          docker compose -f compose.manual.yaml -f compose.build.yaml config --quiet
       - name: Build image
         run: |
           docker build --platform linux/amd64 \
@@ -49,14 +61,23 @@ jobs:
       - name: Smoke-test automatic Baikal provisioning
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$GITHUB_SHA" /opt/bridge/easy.py setup
+      - name: Test automatic and manual sync against synthetic CalDAV
+        run: sh test-source.sh "$IMAGE:sha-$GITHUB_SHA"
       - name: Test local DAV and token-protected ICS end to end
         run: |
           set -eu
-          trap 'docker compose down -v --remove-orphans' EXIT
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
-          docker compose up -d --pull never baikal feed
-          docker compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
-          CI_FEED_TOKEN="$(docker compose exec -T feed cat /feed-secrets/feed-token)"
+          override="$RUNNER_TEMP/bridge-ci.yaml"
+          {
+            printf 'services:\n'
+            for service in setup baikal sync feed; do
+              printf '  %s:\n    image: %s\n' "$service" "$IMAGE:sha-$GITHUB_SHA"
+            done
+          } > "$override"
+          compose() { docker compose -f compose.yaml -f "$override" "$@"; }
+          trap 'compose down -v --remove-orphans' EXIT
+          compose up -d --pull never baikal feed
+          compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
+          CI_FEED_TOKEN="$(compose exec -T feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN
@@ -80,30 +101,111 @@ jobs:
             -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
             image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
           rm "$RUNNER_TEMP/bridge-image.tar"
+      - name: Summarise detected licenses
+        run: |
+          set -eu
+          python3 - "$RUNNER_TEMP/bridge-audit/findings.json" "$RUNNER_TEMP/bridge-audit/licenses.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          licenses = {}
+          for result in data.get("Results") or []:
+              for package in result.get("Packages") or []:
+                  name = package.get("License") or "UNKNOWN"
+                  licenses[name] = licenses.get(name, 0) + 1
+          json.dump({"licenses": sorted(licenses)}, open(sys.argv[2], "w"), indent=2)
+          PY
       - name: Upload image audit reports for manual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-audit-${{ github.sha }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------------
+  # Staging. The reviewed image is published to the registry under a single
+  # immutable, content addressed tag (sha-<commit>). This makes the reviewed
+  # image available in the registry so the release workflow can promote
+  # exactly that digest later.
+  #
+  # This job never publishes a version tag and never touches latest, so
+  # pushing to main cannot publish a release. It runs only for pushes to
+  # main, never for pull requests, so pull request validation has no package
+  # write authority at all.
+  # ---------------------------------------------------------------------
+  stage:
+    name: Stage reviewed image
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the audit reports from the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-audit-${{ github.sha }}
+          path: ${{ runner.temp }}/bridge-audit
+
       - name: Login to GHCR
-        if: github.event_name != 'pull_request'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish commit image
-        if: github.event_name != 'pull_request'
-        run: docker push "$IMAGE:sha-$GITHUB_SHA"
-      - name: Publish latest
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+      # Push ONLY the immutable candidate tag. The digest recorded here is
+      # the registry manifest digest, which is the identity the release
+      # workflow verifies and promotes.
+      - name: Push the immutable candidate tag
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
-          docker push "$IMAGE:latest"
-      - name: Publish release version
-        if: startsWith(github.ref, 'refs/tags/v')
+          set -eu
+          output="$(docker push "${IMAGE}:sha-${GITHUB_SHA}")"
+          printf '%s\n' "$output"
+          digest="$(printf '%s' "$output" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | tail -1)"
+          if [ -z "$digest" ]; then
+            echo "::error::could not determine the registry manifest digest"
+            exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          echo "staged ${IMAGE}:sha-${GITHUB_SHA} as ${digest}"
+
+      # The evidence manifest binds the security report, the SBOM and the
+      # provenance to the exact registry digest that was just published. It
+      # is signed with the release key so that it cannot be forged.
+      - name: Build the signed release evidence manifest
+        env:
+          # The release signing key is a repository secret. It is exposed
+          # only to this step and never to the published image.
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:$GITHUB_REF_NAME"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
+          set -eu
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_KEY is not configured; release evidence cannot be signed"
+            exit 1
+          fi
+          python3 scripts/generate-release-evidence.py \
+            --image-ref "${IMAGE}:sha-${GITHUB_SHA}" \
+            --image-digest "$DIGEST" \
+            --source-sha "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" \
+            --run-id "$GITHUB_RUN_ID" \
+            --base-digest "$(python3 -c 'import json;print(json.load(open("'"$RUNNER_TEMP"'/bridge-audit/base-digests.json"))[0].split("@")[1])')" \
+            --evidence-dir "$RUNNER_TEMP/bridge-audit" \
+            --output "$RUNNER_TEMP/bridge-audit/release-evidence.json" \
+            --key "$RELEASE_SIGNING_KEY"
+
+      - name: Upload the signed release evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/bridge-audit/release-evidence.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Logout
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         run: docker logout ghcr.io
