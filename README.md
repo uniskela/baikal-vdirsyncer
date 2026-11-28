@@ -53,9 +53,7 @@ FEED_BIND=127.0.0.1
 
 Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file.
 
-The GHCR package is currently private pending public distribution review. Authorized users can authenticate with a GitHub classic personal access token with `read:packages` and access to the package before pulling. Once the package is public, no GHCR login will be needed.
-
-Alternatively, with a checkout of the repository, build the image locally using the same tag referenced by Compose:
+The GHCR package is currently private pending public distribution review. Authorized users can authenticate with a GitHub classic personal access token with `read:packages` and access to the package before pulling. Public source users can build the image locally with a checkout of the repository using the same tag referenced by Compose:
 
 ```bash
 docker build -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
@@ -176,7 +174,7 @@ python -m unittest -v
 docker compose config --quiet
 ```
 
-The GitHub Actions workflow runs unit tests, validates Compose, builds the container and smoke-tests automatic provisioning before publishing. Live iCloud behaviour, recurrence and deletion edge cases, broader platform compatibility and independent security review remain areas for further testing.
+The GitHub Actions workflow runs unit tests, validates Compose, builds the container, smoke-tests automatic provisioning and tests local DAV and token-protected ICS delivery using synthetic data before publishing. Live iCloud behaviour, recurrence and deletion edge cases, broader platform compatibility and independent security review remain areas for further testing.
 
 The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
 
@@ -184,10 +182,10 @@ The original manual setup is available in [docs/manual-setup.md](docs/manual-set
 
 This project integrates independently maintained software:
 
-- [Baïkal](https://github.com/sabre-io/Baikal) 0.13.0 — CalDAV server (GPL-2.0-or-later).
+- [Baïkal](https://github.com/sabre-io/Baikal) 0.13.0 — CalDAV server (GPL-3.0-only).
 - [bfren/docker-baikal](https://github.com/bfren/docker-baikal) — upstream container base.
 - [vdirsyncer](https://github.com/pimutils/vdirsyncer) 0.21.0 — CalDAV synchronization (BSD-3-Clause).
 - [sabre/dav](https://github.com/sabre-io/dav) — DAV server and ICS export support.
 
-Upstream software remains subject to its respective licence terms. The bridge's own licence and public container redistribution compliance are pending finalization. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.
+The original bridge code and documentation are licensed under [MIT](LICENSE). Upstream software remains subject to its respective licence terms. See [third-party notices and distribution requirements](THIRD_PARTY_NOTICES.md). Public container redistribution compliance remains pending. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.
 

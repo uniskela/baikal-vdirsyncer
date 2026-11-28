@@ -42,6 +42,17 @@ jobs:
       - name: Smoke-test automatic Baikal provisioning
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$GITHUB_SHA" /opt/bridge/easy.py setup
+      - name: Test local DAV and token-protected ICS end to end
+        run: |
+          set -eu
+          trap 'docker compose down -v --remove-orphans' EXIT
+          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
+          docker compose up -d --pull never baikal feed
+          docker compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
+          CI_FEED_TOKEN="$(docker compose exec -T feed cat /feed-secrets/feed-token)"
+          export CI_FEED_TOKEN
+          python3 test_local_integration.py verify
+          unset CI_FEED_TOKEN
       - name: Verify vdirsyncer
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/vdirsyncer \
