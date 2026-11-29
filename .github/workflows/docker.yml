@@ -1,16 +1,11 @@
 name: Build, Test and Audit Image
 
-# This workflow builds the image, runs the test suite against it, scans it
-# for vulnerabilities and licences, produces an SBOM, and keeps the result
-# as an artifact together with its audit evidence.
+# Validation only. This workflow builds the image, runs the test suite,
+# scans for secrets, vulnerabilities and licences, and uploads audit
+# reports. It never logs in to a registry and never pushes to any registry.
 #
-# It has no package write permission of any kind and performs no registry
-# write of any kind. Nothing here publishes a container tag, so an ordinary
-# merge to main and a pull request alike leave the registry untouched.
-#
-# Publication happens only in release.yml, after explicit maintainer
-# authorisation, and it publishes the artifact produced here rather than
-# rebuilding the image.
+# GHCR publication is deliberately disabled pending separate
+# authorisation. See docs/publication-status.md.
 
 on:
   push:
@@ -19,7 +14,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# No write permission is granted at workflow level or in any job.
 permissions:
   contents: read
 
@@ -32,7 +26,6 @@ env:
 
 jobs:
   build:
-    name: Build, test and audit
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -76,22 +69,6 @@ jobs:
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/vdirsyncer \
             "$IMAGE:sha-$GITHUB_SHA" --version
-
-      # Keep the tested image as an artifact. The published image is this
-      # archive, so the bytes that are published are the bytes that were
-      # tested. The archive is also the source of the OCI manifest digest,
-      # which is the immutable identity of the image.
-      - name: Save the tested image as an OCI archive
-        run: |
-          set -eu
-          mkdir -p "$RUNNER_TEMP/bridge-release"
-          docker save --platform linux/amd64 "$IMAGE:sha-$GITHUB_SHA" \
-            -o "$RUNNER_TEMP/bridge-release/image.tar"
-          python3 scripts/oci_identity.py \
-            --image "$RUNNER_TEMP/bridge-release/image.tar" \
-            --json > "$RUNNER_TEMP/bridge-release/image-identity.json"
-          cat "$RUNNER_TEMP/bridge-release/image-identity.json"
-
       - name: Generate image audit reports
         run: |
           set -eu
@@ -108,62 +85,12 @@ jobs:
             -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
             image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
           rm "$RUNNER_TEMP/bridge-image.tar"
-      - name: Summarise detected licenses
-        run: |
-          set -eu
-          python3 - "$RUNNER_TEMP/bridge-audit/findings.json" "$RUNNER_TEMP/bridge-audit/licenses.json" <<'PY'
-          import json, sys
-          data = json.load(open(sys.argv[1]))
-          licenses = {}
-          for result in data.get("Results") or []:
-              for package in result.get("Packages") or []:
-                  name = package.get("License") or "UNKNOWN"
-                  licenses[name] = licenses.get(name, 0) + 1
-          json.dump({"licenses": sorted(licenses)}, open(sys.argv[2], "w"), indent=2)
-          PY
-
-      # The evidence bundle ties the image identity to the audit reports.
-      # It carries no signature, because a key that the workflow can read is
-      # not an independent trust root. See docs/release-procedure.md.
-      - name: Build the release evidence bundle
-        run: |
-          set -eu
-          python3 scripts/generate-release-evidence.py \
-            --image-digest "$(python3 -c 'import json;print(json.load(open("'"$RUNNER_TEMP"'/bridge-release/image-identity.json"))["manifest_digest"])')" \
-            --image-archive "$RUNNER_TEMP/bridge-release/image.tar" \
-            --source-sha "$GITHUB_SHA" \
-            --source-ref "$GITHUB_REF" \
-            --run-id "$GITHUB_RUN_ID" \
-            --workflow "$GITHUB_WORKFLOW" \
-            --base-digest "$(python3 -c 'import json;print(json.load(open("'"$RUNNER_TEMP"'/bridge-audit/base-digests.json"))[0].split("@")[1])')" \
-            --evidence-dir "$RUNNER_TEMP/bridge-audit" \
-            --output "$RUNNER_TEMP/bridge-audit/release-evidence.json"
-
-      # The artifact holds the image archive and the complete evidence
-      # bundle, so that the release workflow can verify both before it
-      # publishes anything. The contents are uploaded flat, so that the
-      # release workflow finds them at a known place.
-      - name: Stage the image and its evidence bundle
-        run: |
-          set -eu
-          mkdir -p "$RUNNER_TEMP/bridge-candidate"
-          cp "$RUNNER_TEMP/bridge-release/image.tar" "$RUNNER_TEMP/bridge-candidate/image.tar"
-          cp "$RUNNER_TEMP/bridge-release/image-identity.json" "$RUNNER_TEMP/bridge-candidate/image-identity.json"
-          cp -r "$RUNNER_TEMP/bridge-audit/." "$RUNNER_TEMP/bridge-candidate/"
-          ls -la "$RUNNER_TEMP/bridge-candidate"
-      - name: Upload the image and its evidence bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-candidate-${{ github.sha }}
-          path: ${{ runner.temp }}/bridge-candidate/
-          if-no-files-found: error
-          retention-days: 30
-
-      # The audit reports stay available for review in their own right.
+          python3 scripts/summarise-licenses.py \
+            "$RUNNER_TEMP/bridge-audit/findings.json" \
+            "$RUNNER_TEMP/bridge-audit/licenses.json"
       - name: Upload image audit reports for manual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-audit-${{ github.sha }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
-          retention-days: 30
