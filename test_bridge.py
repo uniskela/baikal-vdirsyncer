@@ -2,6 +2,7 @@ import base64
 import http.server
 import json
 from pathlib import Path
+# json used by publish index assertions
 import socket
 import subprocess
 import tempfile
@@ -84,8 +85,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(old.read_bytes(), b'old')
             self.assertEqual(list(self.dir.iterdir()), [old])
         with patch.object(bridge, 'FEEDS', self.dir), patch.object(bridge, 'secret', return_value='test'), patch.object(bridge, 'fetch_export', return_value=ICS):
-            bridge.publish(mappings)
+            bridge.publish(mappings, index=[{'name':'Personal','file':'personal.ics'},{'name':'Work','file':'work.ics'}])
             self.assertEqual(old.read_bytes(), ICS)
             self.assertEqual((self.dir/'work.ics').read_bytes(), ICS)
+            self.assertEqual(json.loads((self.dir/'index.json').read_text())[1]['file'], 'work.ics')
 
 if __name__ == '__main__': unittest.main()

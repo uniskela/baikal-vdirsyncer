@@ -39,7 +39,9 @@ USER root
 RUN --network=none --mount=type=bind,from=apk-inputs,source=/apks,target=/apks \
     apk --no-network --no-cache --repositories-file /dev/null add /apks/*.apk \
     && rm -r /usr/lib/python3.14/ensurepip \
-    && sed -i '\|/alpine/edge/|d' /etc/apk/repositories
+    && sed -i '\|/alpine/edge/|d' /etc/apk/repositories \
+    && addgroup -g 10001 bridge \
+    && adduser -D -H -u 10001 -G bridge bridge
 
 FROM runtime AS python-deps
 ADD --checksum=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13 https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl /tmp/pip.whl
@@ -58,7 +60,7 @@ RUN --network=none --mount=type=bind,from=php-deps,source=/build/vendor,target=/
     && find /etc/bf/src/baikal/vendor -type d -exec chmod 0500 {} + \
     && find /etc/bf/src/baikal/vendor -type f -exec chmod 0400 {} +
 COPY --from=python-deps /opt/bridge-venv /opt/bridge-venv
-COPY bridge.py easy.py dav_transport.py vdirsyncer-0.21.0.patch /opt/bridge/
+COPY bridge.py easy.py dav_transport.py runtime_security.py vdirsyncer-0.21.0.patch /opt/bridge/
 RUN --network=none site=$(/opt/bridge-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
     && cd "$site" \
     && busybox patch -p1 -i /opt/bridge/vdirsyncer-0.21.0.patch \
@@ -67,3 +69,5 @@ RUN --network=none site=$(/opt/bridge-venv/bin/python -c 'import sysconfig; prin
 COPY LICENSE THIRD_PARTY_NOTICES.md /opt/bridge/licenses/
 COPY licenses/vdirsyncer.txt /opt/bridge/licenses/vdirsyncer.txt
 # Retain upstream Baikal entrypoint for the baikal service.
+# Compose starts sync/feed as uid/gid 10001; setup (root) repairs volume ownership
+# for upgrades from earlier root-owned deployments.

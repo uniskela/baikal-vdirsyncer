@@ -33,6 +33,7 @@ services:
   sync:
     image: *image
     entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, sync]
+    # Start as root only to repair ownership of existing volumes, then drop.
     user: "0:0"
     init: true
     restart: unless-stopped
@@ -50,13 +51,19 @@ services:
     environment:
       ICLOUD_USERNAME: ${ICLOUD_USERNAME:-}
       ICLOUD_APP_PASSWORD: ${ICLOUD_APP_PASSWORD:-}
+      ICLOUD_USERNAME_FILE: ${ICLOUD_USERNAME_FILE:-}
+      ICLOUD_APP_PASSWORD_FILE: ${ICLOUD_APP_PASSWORD_FILE:-}
       ICLOUD_CALENDARS: ${ICLOUD_CALENDARS:-}
       SYNC_INTERVAL: "300"
       PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /opt/bridge
     volumes:
       - local_secrets:/local-secrets:ro
       - sync_state:/sync-state
       - feeds:/feeds
+      # Optional file-based Apple credentials (recommended):
+      # - ./secrets/icloud-username:/run/icloud-credentials/username:ro
+      # - ./secrets/icloud-password:/run/icloud-credentials/password:ro
     networks: [dav]
 
   feed:
@@ -74,6 +81,9 @@ services:
     security_opt: [no-new-privileges:true]
     healthcheck:
       disable: true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /opt/bridge
     ports:
       - "${FEED_BIND:-127.0.0.1}:8090:8090"
     volumes:
@@ -83,7 +93,9 @@ services:
 
 networks:
   dav: {}
-  feed_net: {}
+  # Internal: no container egress from the feed service. Host port publish still works.
+  feed_net:
+    internal: true
 
 volumes:
   baikal_config: {}

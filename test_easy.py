@@ -22,6 +22,7 @@ class AutomaticSetupTests(unittest.TestCase):
                     easy.settings()
         with patch.dict(os.environ, {**base, "ICLOUD_CALENDARS": '["Personal"]'}, clear=True):
             self.assertEqual(easy.settings()[2], ["Personal"])
+            self.assertEqual(easy.settings()[3:], ("env", "env"))
         with patch.dict(os.environ, {**base, "ICLOUD_CALENDARS": "all"}, clear=True):
             self.assertIsNone(easy.settings()[2])
 

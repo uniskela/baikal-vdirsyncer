@@ -11,7 +11,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bridge
+import runtime_security as runtime
 
 CONFIG = Path('/config/baikal.yaml')
 DB = Path('/data/db/db.sqlite')
@@ -19,6 +22,9 @@ SCHEMA = Path('/etc/bf/src/baikal/Core/Resources/Db/SQLite/db.sql')
 LOCAL = Path('/local-secrets/baikal-password')
 FEED = Path('/feed-secrets/feed-token')
 STATE = Path('/sync-state')
+FEEDS = Path('/feeds')
+ICLOUD_USER_FILE = Path('/run/icloud-credentials/username')
+ICLOUD_PASS_FILE = Path('/run/icloud-credentials/password')
 REALM = 'BaikalDAV'
 LOCAL_URL = 'http://baikal/dav.php/'
 APPLE_URL = 'https://caldav.icloud.com/'
@@ -39,6 +45,9 @@ def get_or_create(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         atomic_write(path, secrets.token_urlsafe(32) + '\n')
+        if os.geteuid() == 0:
+            os.chown(path, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
+            os.chmod(path, 0o600)
     value = path.read_text().strip()
     if not bridge.TOKEN.fullmatch(value):
         raise ValueError('Invalid stored secret')
@@ -47,6 +56,14 @@ def get_or_create(path):
 def provision():
     password = get_or_create(LOCAL)
     get_or_create(FEED)
+    # Ensure non-root sync/feed roles can read secrets on upgraded root-owned volumes.
+    if os.geteuid() == 0:
+        for directory in (LOCAL.parent, FEED.parent):
+            runtime.ensure_owned(directory, mode=0o700)
+            for child in directory.iterdir():
+                if child.is_file():
+                    os.chown(child, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
+                    os.chmod(child, 0o600)
     DB.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     marker = DB.parent.parent / 'INSTALL_DISABLED'
@@ -81,10 +98,12 @@ def provision():
     print('Baikal provisioned', flush=True)
 
 def settings():
-    username = os.environ.get('ICLOUD_USERNAME','').strip()
-    password = os.environ.get('ICLOUD_APP_PASSWORD','').strip()
-    if not username or not password:
-        raise ValueError('Set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD')
+    username, user_source = runtime.resolve_credential(
+        'ICLOUD_USERNAME', 'ICLOUD_USERNAME_FILE', ICLOUD_USER_FILE
+    )
+    password, pass_source = runtime.resolve_credential(
+        'ICLOUD_APP_PASSWORD', 'ICLOUD_APP_PASSWORD_FILE', ICLOUD_PASS_FILE
+    )
     selection = os.environ.get('ICLOUD_CALENDARS','').strip()
     if selection == 'all':
         names = None
@@ -92,7 +111,7 @@ def settings():
         names = json.loads(selection)
         if not isinstance(names,list) or not names or any(not isinstance(n,str) or not n for n in names):
             raise ValueError('ICLOUD_CALENDARS must be all or a JSON array of exact calendar names')
-    return username,password,names
+    return username, password, names, user_source, pass_source
 
 def alias_for(collection):
     return 'calendar-' + hashlib.sha256(collection.encode()).hexdigest()[:24]
@@ -127,9 +146,24 @@ async def discover_and_create(username,password,names,local_password):
             index.append({'name':name,'file':alias+'.ics'})
         return mappings,index
 
+def _password_fetch(pass_source, password):
+    """Materialize the Apple password under sync-state for vdirsyncer.
+
+    Works for both file-based and environment credentials so the password is
+    never passed through printenv, and remains readable after the privilege drop.
+    """
+    del pass_source  # source is recorded by settings(); materialization is uniform.
+    STATE.mkdir(exist_ok=True)
+    materialised = STATE / '.icloud-app-password'
+    atomic_write(materialised, password + '\n')
+    if os.geteuid() == 0:
+        os.chown(materialised, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
+    os.chmod(materialised, 0o600)
+    return ['command', 'cat', str(materialised)]
+
 def sync():
-    username,password,names = settings()
-    local_password = LOCAL.read_text().strip()
+    username, password, names, _user_source, pass_source = _PRELOADED_SETTINGS or settings()
+    local_password = bridge._SECRET_CACHE.get('baikal-password') or LOCAL.read_text().strip()
     STATE.mkdir(exist_ok=True)
     # Refuse account changes on an existing replica; separate deployment required.
     account = STATE / 'account.sha256'
@@ -139,11 +173,12 @@ def sync():
     if not account.exists():
         atomic_write(account,digest)
     mappings,index = asyncio.run(asyncio.wait_for(discover_and_create(username,password,names,local_password), timeout=120))
+    password_fetch = _password_fetch(pass_source, password)
     cfg = configparser.ConfigParser(interpolation=None)
     cfg['general'] = {'status_path':json.dumps(str(STATE)+'/')}
     cfg['pair mirror'] = {k:json.dumps(v) for k,v in dict(a='icloud',b='baikal',collections=mappings,conflict_resolution='a wins',partial_sync='revert').items()}
     cfg['storage icloud'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':APPLE_URL,'username':username,
-        'password.fetch':['command','printenv','ICLOUD_APP_PASSWORD'],'read_only':True,'item_types':['VEVENT']}.items()}
+        'password.fetch':password_fetch,'read_only':True,'item_types':['VEVENT']}.items()}
     cfg['storage baikal'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':LOCAL_URL,'username':'phonebox',
         'password.fetch':['command','cat',str(LOCAL)],'auth':'basic','read_only':False,'item_types':['VEVENT']}.items()}
     with tempfile.TemporaryDirectory() as tmp:
@@ -151,25 +186,45 @@ def sync():
         with path.open('w') as f: cfg.write(f)
         for cmd in ('discover','sync'):
             bridge.run_vdir([cmd,'mirror'], path, timeout=900, stdin=subprocess.DEVNULL)
-    # Preserve last successful feeds on sync/export failure.
+    # Preserve last successful feeds on sync/export failure; publish feeds+index together.
     bridge.secret = lambda name: local_password
-    bridge.publish(mappings)
-    atomic_write(bridge.FEEDS/'index.json',json.dumps(index,ensure_ascii=False))
+    bridge.publish(mappings, index=index)
     print('Sync succeeded:',len(index),'calendar(s)',flush=True)
+
+_PRELOADED_SETTINGS = None
+
+
+def prepare_role(role):
+    # Secret mounts are read-only. Read them before the privilege drop so
+    # upgrades from root-owned files still work; setup also chowns when possible.
+    global _PRELOADED_SETTINGS
+    if role == 'feed':
+        bridge._SECRET_CACHE['feed-token'] = FEED.read_text().strip()
+        bridge.secret = lambda name: bridge._SECRET_CACHE.get(name) or FEED.read_text().strip()
+    elif role == 'sync':
+        _PRELOADED_SETTINGS = settings()
+        bridge._SECRET_CACHE['baikal-password'] = LOCAL.read_text().strip()
+        runtime.prepare_sync_volumes(STATE, FEEDS)
+        # Materialize Apple password for vdirsyncer before drop when using env.
+        _password_fetch(_PRELOADED_SETTINGS[4], _PRELOADED_SETTINGS[1])
+    if role in {'sync', 'feed'}:
+        runtime.drop_privileges()
+
 
 def main():
     role = sys.argv[1]
     if role == 'setup':
         provision()
-    elif role == 'feed':
-        bridge.secret = lambda name: FEED.read_text().strip()
+        return
+    prepare_role(role)
+    if role == 'feed':
         bridge.serve()
     elif role == 'sync':
         while True:
             try:
                 sync()
             except Exception as e:
-                print('Sync failed:',type(e).__name__, '- previous feeds retained',flush=True)
+                print('Sync failed:', runtime.redact_exception(e), '- previous feeds retained', flush=True)
             time.sleep(max(60,int(os.getenv('SYNC_INTERVAL','300'))))
     else:
         raise SystemExit('Unknown role')

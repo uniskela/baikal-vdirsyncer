@@ -82,8 +82,21 @@ jobs:
           compose() { docker compose -f compose.yaml -f "$override" "$@"; }
           trap 'compose down -v --remove-orphans' EXIT
           compose up -d --pull never baikal feed
+          # Feed must be serving as the dedicated non-root bridge user (uid 10001).
+          feed_uid="$(compose exec -T feed awk '/^Uid:/{print $2; exit}' /proc/1/status)"
+          test "$feed_uid" = "10001"
           compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
-          CI_FEED_TOKEN="$(compose exec -T feed cat /feed-secrets/feed-token)"
+          CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
+          export CI_FEED_TOKEN
+          python3 test_local_integration.py verify
+          unset CI_FEED_TOKEN
+          # Upgrade path: root-owned feeds volume remains readable; recreate feed and re-check drop.
+          compose run --rm --no-deps --user 0 --entrypoint /bin/sh sync -c 'chown -R 0:0 /feeds && chmod -R a+rX /feeds'
+          compose up -d --pull never --force-recreate feed
+          sleep 2
+          feed_uid="$(compose exec -T feed awk '/^Uid:/{print $2; exit}' /proc/1/status)"
+          test "$feed_uid" = "10001"
+          CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN

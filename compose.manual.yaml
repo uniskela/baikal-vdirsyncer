@@ -28,6 +28,7 @@ services:
     environment:
       SYNC_INTERVAL: '300'
       PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: /opt/bridge
     volumes:
       - ./config:/bridge-config:ro
       - ./secrets/icloud-password:/run/bridge-secrets/icloud-password:ro
@@ -50,6 +51,7 @@ services:
       disable: true
     environment:
       PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: /opt/bridge
     ports:
       - '${FEED_BIND:-127.0.0.1}:${FEED_PORT:-8090}:8090'
     volumes:
@@ -58,7 +60,8 @@ services:
     networks: [feed_net]
 networks:
   dav: {}
-  feed_net: {}
+  feed_net:
+    internal: true
 volumes:
   baikal_config: {}
   baikal_data: {}

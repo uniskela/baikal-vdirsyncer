@@ -42,16 +42,20 @@ For stronger isolation, consider a separate Apple Account with view-only shares 
 
 Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted AMD64 host, and outbound HTTPS access to iCloud.
 
-Download [compose.yaml](compose.yaml) into a directory on your Docker host. Create a file named `.env` beside it:
+Download [compose.yaml](compose.yaml) into a directory on your Docker host. Create a file named `.env` beside it.
+
+**Recommended:** mount Apple credentials as files and point Compose at them:
 
 ```dotenv
-ICLOUD_USERNAME=your-apple-email@example.com
-ICLOUD_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx
+ICLOUD_USERNAME_FILE=/run/icloud-credentials/username
+ICLOUD_APP_PASSWORD_FILE=/run/icloud-credentials/password
 ICLOUD_CALENDARS='["Personal","Work"]'
 FEED_BIND=127.0.0.1
 ```
 
-Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file.
+Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain supported for compatibility, but file-based credentials are preferred so secrets are not stored in the container environment.
+
+Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file or credential files.
 
 The GHCR package is currently private pending public distribution review. Authorized users can authenticate with a GitHub classic personal access token with `read:packages` and access to the package before pulling. Public source users can build the image locally with a checkout of the repository using the same tag referenced by Compose:
 
@@ -117,10 +121,14 @@ The default address is accessible only on the Docker host. For a remote host, us
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `ICLOUD_USERNAME` | Yes | Apple Account email address. |
-| `ICLOUD_APP_PASSWORD` | Yes | App-specific password, not your normal Apple password. |
+| `ICLOUD_USERNAME_FILE` | Recommended | Path to a file containing the Apple Account email. |
+| `ICLOUD_APP_PASSWORD_FILE` | Recommended | Path to a file containing the app-specific password. |
+| `ICLOUD_USERNAME` | Compatibility | Apple Account email when files are not used. |
+| `ICLOUD_APP_PASSWORD` | Compatibility | App-specific password when files are not used. |
 | `ICLOUD_CALENDARS` | Yes | JSON array of unique calendar names, or the literal `all`. |
 | `FEED_BIND` | No | Host IP address to bind port 8090 to. Defaults to `127.0.0.1`. |
+
+See [docs/runtime-hardening.md](docs/runtime-hardening.md) for non-root runtime behaviour, feed limits, withdrawal/token rotation and network isolation.
 
 The worker waits 300 seconds after each completed sync. The feed server listens on port 8090; the calendar application's refresh interval is independent. The current Compose file sets the Baïkal timezone to Australia/Sydney and the sync interval to 300 seconds; change those service environment values if needed.
 
