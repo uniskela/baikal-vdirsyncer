@@ -53,7 +53,7 @@ At https://account.apple.com/ generate an app-specific password under Sign-In an
 nano config/vdirsyncer.ini
 ```
 
-Enter the app-specific password and Baïkal phonebox user's password in the prompts. Enter your Apple Account email in the local config. Keep read_only = true, conflict_resolution = "a wins", partial_sync = "revert". The wrapper rejects unexpected settings. Secret files are excluded from Git and Docker build context, protected by local permissions but not encrypted at rest. Never send or commit them. Back up your calendars independently.
+Enter the app-specific password and Baïkal phonebox user's password in the prompts. Enter your Apple Account email in the local config. Keep read_only = true, conflict_resolution = "a wins", partial_sync = "revert". The wrapper rejects unexpected settings. Secret files are excluded from Git and Docker build context, protected by local permissions but not encrypted at rest. The sync and feed services run as UID/GID `10001`; ensure `secrets/*` are readable by that user (for example `chown 10001:10001 secrets/*`). Never send or commit them. Back up your calendars independently.
 
 ## 4. Select calendars and test
 

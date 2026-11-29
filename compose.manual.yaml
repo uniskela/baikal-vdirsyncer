@@ -15,7 +15,7 @@ services:
     <<: *image
     entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
     command: ['loop']
-    user: '0:0'
+    user: '10001:10001'
     init: true
     restart: unless-stopped
     depends_on: [baikal]
@@ -40,7 +40,7 @@ services:
     <<: *image
     entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
     command: ['serve']
-    user: '0:0'
+    user: '10001:10001'
     init: true
     restart: unless-stopped
     read_only: true

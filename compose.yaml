@@ -18,6 +18,9 @@ services:
       - baikal_data:/data
       - local_secrets:/local-secrets
       - feed_secrets:/feed-secrets
+      # Repair ownership for non-root sync/feed on upgrades from root-owned volumes.
+      - sync_state:/sync-state
+      - feeds:/feeds
 
   baikal:
     image: *image
@@ -33,8 +36,8 @@ services:
   sync:
     image: *image
     entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, sync]
-    # Start as root only to repair ownership of existing volumes, then drop.
-    user: "0:0"
+    # Non-root from process start. cap_drop ALL prevents in-process setuid.
+    user: "10001:10001"
     init: true
     restart: unless-stopped
     depends_on:
@@ -69,7 +72,7 @@ services:
   feed:
     image: *image
     entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, feed]
-    user: "0:0"
+    user: "10001:10001"
     init: true
     restart: unless-stopped
     depends_on:

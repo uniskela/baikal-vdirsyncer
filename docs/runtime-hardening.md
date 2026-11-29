@@ -7,13 +7,14 @@ integrity remain Stage 2B.
 ## Least privilege
 
 - The image defines a dedicated `bridge` user and group (UID/GID `10001`).
-- `sync` and `feed` start as root only long enough to repair ownership of
-  writable volumes on upgrades from earlier root-owned deployments, then drop
-  to `10001` before performing work.
+- `sync` and `feed` run as `10001:10001` from process start. With
+  `cap_drop: [ALL]` and `no-new-privileges:true`, in-process `setuid` is not
+  available, so Compose sets the user directly.
+- The one-shot `setup` service stays root so it can provision Baïkal and repair
+  ownership of `/local-secrets`, `/feed-secrets`, `/sync-state` and `/feeds`
+  on upgrades from earlier root-owned deployments.
 - `read_only: true`, `cap_drop: [ALL]` and `no-new-privileges:true` remain in
-  effect for both services.
-- The one-shot `setup` service stays root so it can provision Baïkal and chown
-  generated secrets under `/local-secrets` and `/feed-secrets`.
+  effect for sync and feed.
 
 ## Credentials
 

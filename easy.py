@@ -56,7 +56,9 @@ def get_or_create(path):
 def provision():
     password = get_or_create(LOCAL)
     get_or_create(FEED)
-    # Ensure non-root sync/feed roles can read secrets on upgraded root-owned volumes.
+    # Ensure non-root sync/feed roles can use secrets and writable volumes after
+    # upgrades from earlier root-owned deployments. Compose starts sync/feed as
+    # uid 10001 with cap_drop ALL, so ownership must be repaired here.
     if os.geteuid() == 0:
         for directory in (LOCAL.parent, FEED.parent):
             runtime.ensure_owned(directory, mode=0o700)
@@ -64,6 +66,7 @@ def provision():
                 if child.is_file():
                     os.chown(child, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
                     os.chmod(child, 0o600)
+        runtime.prepare_sync_volumes(STATE, FEEDS)
     DB.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     marker = DB.parent.parent / 'INSTALL_DISABLED'
