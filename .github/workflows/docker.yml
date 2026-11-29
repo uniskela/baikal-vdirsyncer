@@ -82,8 +82,8 @@ jobs:
           compose() { docker compose -f compose.yaml -f "$override" "$@"; }
           trap 'compose down -v --remove-orphans' EXIT
           compose up -d --pull never baikal feed
-          # Feed must be serving as the dedicated non-root bridge user (uid 10001).
-          feed_uid="$(compose exec -T feed awk '/^Uid:/{print $2; exit}' /proc/1/status)"
+          # With init:true, PID 1 is docker-init; the feed worker must be uid 10001.
+          feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
           test "$feed_uid" = "10001"
           compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
           CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
@@ -94,7 +94,7 @@ jobs:
           compose run --rm --no-deps --user 0 --entrypoint /bin/sh sync -c 'chown -R 0:0 /feeds && chmod -R a+rX /feeds'
           compose up -d --pull never --force-recreate feed
           sleep 2
-          feed_uid="$(compose exec -T feed awk '/^Uid:/{print $2; exit}' /proc/1/status)"
+          feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
           test "$feed_uid" = "10001"
           CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
