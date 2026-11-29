@@ -87,7 +87,7 @@ jobs:
           feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
           test "$feed_uid" = "10001"
           compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
-          CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
+          CI_FEED_TOKEN="$(compose exec -T --user 10001 feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN
@@ -97,7 +97,7 @@ jobs:
           sleep 2
           feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
           test "$feed_uid" = "10001"
-          CI_FEED_TOKEN="$(compose exec -T -u 0 feed cat /feed-secrets/feed-token)"
+          CI_FEED_TOKEN="$(compose exec -T --user 10001 feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN

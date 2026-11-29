@@ -61,12 +61,14 @@ def provision():
     # uid 10001 with cap_drop ALL, so ownership must be repaired here.
     if os.geteuid() == 0:
         for directory in (LOCAL.parent, FEED.parent):
-            runtime.ensure_owned(directory, mode=0o700)
+            runtime.ensure_owned(directory, mode=0o755)
             for child in directory.iterdir():
                 if child.is_file():
                     os.chown(child, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
-                    os.chmod(child, 0o600)
+                    os.chmod(child, 0o640)
         runtime.prepare_sync_volumes(STATE, FEEDS)
+        if LOCAL.stat().st_uid != runtime.BRIDGE_UID or FEED.stat().st_uid != runtime.BRIDGE_UID:
+            raise RuntimeError('Failed to assign bridge ownership to generated secrets')
     DB.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     marker = DB.parent.parent / 'INSTALL_DISABLED'
