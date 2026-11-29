@@ -1,9 +1,15 @@
-name: Build and Publish Docker Image
+name: Build, Test and Audit Image
+
+# Validation only. This workflow builds the image, runs the test suite,
+# scans for secrets, vulnerabilities and licences, and uploads audit
+# reports. It never logs in to a registry and never pushes to any registry.
+#
+# GHCR publication is deliberately disabled pending separate
+# authorisation. See docs/publication-status.md.
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -23,7 +29,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -80,30 +85,12 @@ jobs:
             -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
             image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
           rm "$RUNNER_TEMP/bridge-image.tar"
+          python3 scripts/summarise-licenses.py \
+            "$RUNNER_TEMP/bridge-audit/findings.json" \
+            "$RUNNER_TEMP/bridge-audit/licenses.json"
       - name: Upload image audit reports for manual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-audit-${{ github.sha }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
-      - name: Login to GHCR
-        if: github.event_name != 'pull_request'
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish commit image
-        if: github.event_name != 'pull_request'
-        run: docker push "$IMAGE:sha-$GITHUB_SHA"
-      - name: Publish latest
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: |
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
-          docker push "$IMAGE:latest"
-      - name: Publish release version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:$GITHUB_REF_NAME"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-      - name: Logout
-        if: always() && github.event_name != 'pull_request'
-        run: docker logout ghcr.io
