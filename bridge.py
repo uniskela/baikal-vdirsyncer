@@ -347,7 +347,10 @@ def prepare_manual_runtime(role):
 
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else ''
-    if command in {'once', 'loop', 'serve'}:
+    # Drop privileges only for long-running Compose roles. One-shot
+    # list/discover/once keep the caller identity so synthetic tests and
+    # interactive maintenance can use temporary configs.
+    if command in {'loop', 'serve'}:
         prepare_manual_runtime('serve' if command == 'serve' else 'sync')
     if command == 'list':
         list_calendars()
