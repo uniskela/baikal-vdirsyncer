@@ -102,7 +102,8 @@ jobs:
           python3 test_local_integration.py verify
           unset CI_FEED_TOKEN
           # Upgrade path: root-owned feeds volume remains readable; recreate feed and re-check drop.
-          compose run --rm --no-deps --user 0 --entrypoint /bin/sh sync -c 'chown -R 0:0 /feeds && chmod -R a+rX /feeds'
+          # Use setup (root, no cap_drop). sync drops ALL capabilities, so chown fails even as uid 0.
+          compose run --rm --no-deps --entrypoint /bin/sh setup -c 'chown -R 0:0 /feeds && chmod -R a+rX /feeds'
           compose up -d --pull never --force-recreate feed
           sleep 2
           feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
