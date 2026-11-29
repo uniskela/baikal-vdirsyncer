@@ -82,8 +82,11 @@ proxies must not treat feeds as publicly cacheable. Sync interval defaults to
 
 - `baikal` and `sync` share the `dav` network. Sync retains egress so it can
   reach iCloud over HTTPS.
-- `feed` is attached only to `feed_net` with `internal: true`, so the feed
-  container has no outbound network path.
+- `feed` is attached only to `feed_net`, so it cannot reach Baïkal or the
+  `dav` network. Docker `internal: true` is intentionally not used: it
+  blocks host-published ports on common engines. Instead `feed_net` disables
+  IP masquerade (`enable_ip_masquerade: false`) so the feed has no NAT path
+  to the internet while `FEED_BIND` port publish still works.
 - Publish the feed only on a private address (`FEED_BIND=127.0.0.1` by
   default). For remote access use an SSH tunnel or a trusted reverse proxy
   with HTTPS. Redact or disable proxy access logs that would record the token
@@ -103,6 +106,9 @@ Upgrading from the baseline image that wrote root-owned volumes:
 ## Limitations
 
 - Baïkal itself still runs as provided by the upstream image.
+- Disabling IP masquerade blocks Docker NAT egress from `feed`; a compromised
+  feed process could still attempt direct L2/L3 paths on the host bridge.
+  Prefer host firewall rules if you need stronger containment.
 - Historical Actions runs that published images remain a residual registry
   risk controlled by GHCR write ACLs (see `docs/publication-status.md`).
 - Stage 2B will address dependency and build integrity separately.

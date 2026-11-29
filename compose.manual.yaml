@@ -60,8 +60,12 @@ services:
     networks: [feed_net]
 networks:
   dav: {}
+  # Dedicated network; not internal (that blocks host port publish). Disable
+  # Docker NAT masquerade to restrict unnecessary feed egress.
   feed_net:
-    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 volumes:
   baikal_config: {}
   baikal_data: {}

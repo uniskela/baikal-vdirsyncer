@@ -367,5 +367,18 @@ class PrivilegeHelperTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o755)
 
 
+class ComposeNetworkTests(unittest.TestCase):
+    def test_feed_network_isolates_without_blocking_host_ports(self):
+        # Avoid PyYAML: CI unit tests run with the stock interpreter only.
+        root = Path(__file__).resolve().parent
+        for name in ("compose.yaml", "compose.manual.yaml"):
+            text = (root / name).read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^\s+networks:\s*\[feed_net\]\s*$")
+            self.assertRegex(text, r"(?m)^\s+networks:\s*\[dav\]\s*$")
+            self.assertIn('com.docker.network.bridge.enable_ip_masquerade: "false"', text)
+            # Docker internal networks block host-published ports on common engines.
+            self.assertNotRegex(text, r"(?ms)feed_net:.*?^\s+internal:\s*true\s*$")
+
+
 if __name__ == "__main__":
     unittest.main()

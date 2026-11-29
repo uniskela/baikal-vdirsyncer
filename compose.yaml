@@ -96,9 +96,13 @@ services:
 
 networks:
   dav: {}
-  # Internal: no container egress from the feed service. Host port publish still works.
+  # Dedicated network keeps feed off the DAV plane. Docker's "internal: true"
+  # blocks host-published ports, so egress is restricted by disabling NAT
+  # masquerade instead (published FEED_BIND ports still work).
   feed_net:
-    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   baikal_config: {}

@@ -80,12 +80,22 @@ jobs:
             done
           } > "$override"
           compose() { docker compose -f compose.yaml -f "$override" "$@"; }
-          trap 'compose down -v --remove-orphans' EXIT
+          trap 'compose logs feed baikal || true; compose down -v --remove-orphans' EXIT
           compose up -d --pull never baikal feed
           sleep 2
           # With init:true, PID 1 is docker-init; the feed worker must be uid 10001.
           feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
           test "$feed_uid" = "10001"
+          # Host-published feed port must be reachable (feed_net must not be internal).
+          python3 - <<'PY'
+          import urllib.error, urllib.request
+          try:
+              urllib.request.urlopen("http://127.0.0.1:8090/", timeout=3)
+          except urllib.error.HTTPError:
+              pass  # any HTTP response means the port is published
+          except Exception as exc:
+              raise SystemExit(f"feed port 8090 not reachable from host: {exc}") from exc
+          PY
           compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
           CI_FEED_TOKEN="$(compose exec -T --user 10001 feed cat /feed-secrets/feed-token)"
           export CI_FEED_TOKEN
