@@ -11,6 +11,10 @@ The MIT licence in this repository applies to the original bridge code and its d
 
 The upstream Baïkal project declares GPL-3.0-only in its release composer metadata; some individual legacy headers refer to GPLv2-or-later. Preserve the original notices. The container also includes transitive Python, PHP and Alpine system dependencies under their own licences.
 
+## vdirsyncer 0.21.0 patch
+
+The Dockerfile applies [vdirsyncer-0.21.0.patch](vdirsyncer-0.21.0.patch) to the installed 0.21.0 wheel and installs [dav_transport.py](dav_transport.py) as `vdirsyncer.storage.bridge_transport`. The patch wires the same transport into CLI and Python CalDAV operations, validates discovery and item links before use, and aborts missing iCloud collection handling before the CLI prompt. The original BSD-3-Clause notice is included verbatim in the image. The patch and transport source are also included under `/opt/bridge/`. [Upstream notice](licenses/vdirsyncer.txt)
+
 ## Distribution boundary
 
 The source repository and Dockerfile may be made available independently of the prebuilt GHCR image. A user may build a private image locally by fetching upstream components. Do **not** make the project's prebuilt GHCR package public until the following are complete for the exact published image digest:

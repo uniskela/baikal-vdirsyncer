@@ -2,14 +2,17 @@
 """One-way sync and cached private ICS endpoint. No Apple credentials in feed role."""
 import base64
 import configparser
+import hashlib
 import hmac
 import http.server
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.parse
@@ -17,8 +20,9 @@ import urllib.request
 
 CONFIG = Path('/bridge-config/vdirsyncer.ini')
 SECRET = Path('/run/bridge-secrets')
+STATUS_PATH = '/sync-state/'
 FEEDS = Path('/feeds')
-VDIR = '/opt/bridge-venv/bin/vdirsyncer'
+VDIRSYNCER_SOURCE_SHA256 = '705e0135fc5db4d5e417faef812d2299ece83c873ab617ef05681efead3a541a'
 SLUG = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 MAX_BYTES = 32 * 1024 * 1024
@@ -40,16 +44,16 @@ def load_config(discovery=False):
     if set(cfg.sections()) != {'general', 'pair mirror', 'storage icloud', 'storage baikal'}:
         raise ValueError('Unexpected configuration sections')
     expected = {
-        ('general', 'status_path'): '/sync-state/',
+        ('general', 'status_path'): STATUS_PATH,
         ('pair mirror', 'a'): 'icloud', ('pair mirror', 'b'): 'baikal',
         ('pair mirror', 'conflict_resolution'): 'a wins', ('pair mirror', 'partial_sync'): 'revert',
         ('storage icloud', 'type'): 'caldav', ('storage icloud', 'url'): 'https://caldav.icloud.com/',
         ('storage icloud', 'read_only'): True, ('storage icloud', 'item_types'): ['VEVENT'],
-        ('storage icloud', 'password.fetch'): ['command', 'cat', '/run/bridge-secrets/icloud-password'],
+        ('storage icloud', 'password.fetch'): ['command', 'cat', str(SECRET / 'icloud-password')],
         ('storage baikal', 'type'): 'caldav', ('storage baikal', 'url'): 'http://baikal/dav.php/',
         ('storage baikal', 'username'): 'phonebox', ('storage baikal', 'auth'): 'basic',
         ('storage baikal', 'read_only'): False, ('storage baikal', 'item_types'): ['VEVENT'],
-        ('storage baikal', 'password.fetch'): ['command', 'cat', '/run/bridge-secrets/baikal-password'],
+        ('storage baikal', 'password.fetch'): ['command', 'cat', str(SECRET / 'baikal-password')],
     }
     for (s,k), v in expected.items():
         if val(s,k) != v:
@@ -77,8 +81,31 @@ def load_config(discovery=False):
     return cfg, mappings
 
 
-def run_vdir(args, config=CONFIG, timeout=None):
-    subprocess.run([VDIR, '-c', str(config), *args], check=True, timeout=timeout)
+def require_patched_vdirsyncer():
+    # Digest of the 0.21.0 wheel's Python sources after applying the bridge patch.
+    package = Path(sysconfig.get_path('purelib')) / 'vdirsyncer'
+    spec = find_spec('vdirsyncer')
+    error = 'Required patched vdirsyncer is missing or incompatible'
+    if spec is None or spec.origin != str(package / '__init__.py'):
+        raise RuntimeError(error)
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(package.rglob('*')):
+            if path.is_dir():
+                continue
+            if not path.is_file() or path.suffix != '.py':
+                raise RuntimeError(error)
+            digest.update(path.relative_to(package).as_posix().encode() + b'\0')
+            digest.update(path.read_bytes() + b'\0')
+    except OSError:
+        raise RuntimeError(error) from None
+    if digest.hexdigest() != VDIRSYNCER_SOURCE_SHA256:
+        raise RuntimeError(error)
+
+
+def run_vdir(args, config=None, timeout=None, stdin=None):
+    command = [sys.executable, '-IB', str(Path(__file__).resolve()), '_vdir', '-c', str(config or CONFIG), *args]
+    subprocess.run(command, check=True, timeout=timeout, stdin=stdin)
 
 
 def list_calendars():
@@ -101,8 +128,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch_export(uri, password, base='http://baikal/dav.php/calendars/phonebox/'):
-    url = base + urllib.parse.quote(uri, safe='') + '/?export'
+def fetch_export(uri, password):
+    url = 'http://baikal/dav.php/calendars/phonebox/' + urllib.parse.quote(uri, safe='') + '/?export'
     auth = base64.b64encode(('phonebox:' + password).encode()).decode()
     request = urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth, 'Accept': 'text/calendar'})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -210,4 +237,12 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['_vdir']:
+        try:
+            require_patched_vdirsyncer()
+        except RuntimeError as e:
+            raise SystemExit(str(e)) from None
+        from vdirsyncer.cli import app
+        app(args=sys.argv[2:], prog_name='vdirsyncer')
+    else:
+        main()

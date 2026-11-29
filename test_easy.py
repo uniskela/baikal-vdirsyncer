@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 from pathlib import Path
@@ -7,6 +8,11 @@ from unittest.mock import patch
 import easy
 
 class AutomaticSetupTests(unittest.TestCase):
+    def test_discovery_requires_patched_runtime(self):
+        with patch('bridge.find_spec', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'Required patched vdirsyncer'):
+                asyncio.run(easy.discover_and_create('fixture@example.invalid', 'unused', None, 'unused'))
+
     def test_calendar_selection_is_explicit(self):
         base = {"ICLOUD_USERNAME": "example@example.invalid",
                 "ICLOUD_APP_PASSWORD": "test-password"}
@@ -18,13 +24,6 @@ class AutomaticSetupTests(unittest.TestCase):
             self.assertEqual(easy.settings()[2], ["Personal"])
         with patch.dict(os.environ, {**base, "ICLOUD_CALENDARS": "all"}, clear=True):
             self.assertIsNone(easy.settings()[2])
-
-    def test_collection_origin_validation(self):
-        for url in ("https://caldav.icloud.com/calendar/", "https://p01-caldav.icloud.com/calendar/"):
-            self.assertTrue(easy.apple_collection_url(url))
-        for url in ("http://caldav.icloud.com/", "https://icloud.com.example.org/",
-                    "https://example.org/icloud.com", "https://user:pass@icloud.com/"):
-            self.assertFalse(easy.apple_collection_url(url))
 
     def test_alias_is_stable_and_path_safe(self):
         alias = easy.alias_for("../../private calendar")

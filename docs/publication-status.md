@@ -16,6 +16,9 @@ The validation workflow holds `contents: read` only. It does not grant
 It uploads audit reports (findings, SBOM, licence summary, image id, base
 digests) for manual review. It does not upload a container archive.
 
+`workflow_dispatch` remains available for **validation only**. It uses the same
+read-only permissions and cannot publish.
+
 ## What this revision does not include
 
 - No automatic GHCR publication on merge, PR, tag, or manual validation.
@@ -24,7 +27,32 @@ digests) for manual review. It does not upload a container archive.
 - No replacement release-authorisation mechanism.
 
 A separate, explicitly authorised publication design may be introduced later.
-Until then, no CI path in this repository may publish an image.
+Until then, no **current** CI path in this repository may publish an image.
+
+## Residual historical risks
+
+The freeze applies to the workflow definition on current `main`. It does **not**
+rewrite history. Independent review identified residual paths that the freeze
+alone does not erase:
+
+1. **Historical workflow re-runs.** Older Actions runs used
+   `Build and Publish Docker Image`, which granted `packages: write` and ran
+   `docker login` / `docker push`. Re-running those jobs replays the workflow
+   as recorded for that run, not the frozen definition on `main`.
+2. **Tag pushes against pre-freeze commits.** Commits from before the freeze
+   still contain the publish workflow and its `v*` tag trigger. Pushing a
+   matching tag that resolves to such a commit can start that historical
+   definition.
+3. **`workflow_dispatch` on historical definitions.** Dispatching or
+   re-dispatching an old publish workflow (including environment-probe era
+   trees) is outside the freeze’s live control plane.
+
+These paths are mitigated operationally by restricting GHCR Actions write
+access at the package/registry ACL. That restriction is an external control:
+do not treat the freeze workflow text as sufficient by itself against
+re-runs, tag pushes to old SHAs, or historical dispatches. Do not re-run
+historical publish workflows or restore registry tags without separate
+authorisation.
 
 ## Stage 1 reconciliation
 
@@ -38,4 +66,5 @@ the branches are reconciled:
   retagging `latest` for the local DAV/ICS job
 
 This freeze only removes registry publication authority. It must not drop
-those Stage 1 checks during merge or rebase.
+those Stage 1 checks, licence reporting, or publication-freeze tests during
+merge or rebase.
