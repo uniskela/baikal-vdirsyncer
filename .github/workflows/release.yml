@@ -1,0 +1,203 @@
+name: Release Image
+
+# Tag-triggered release path. Ordinary commits and pull requests never reach
+# this workflow. Publication stays off until `.github/publish-enabled`
+# contains exactly `true` after redistribution requirements are satisfied
+# and the maintainer approves activation. See docs/publication-status.md.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/uniskela/baikal-vdirsyncer
+
+jobs:
+  validate:
+    name: Build, test and audit tagged revision
+    uses: ./.github/workflows/docker.yml
+    with:
+      upload_image_archive: true
+    permissions:
+      contents: read
+
+  gate:
+    name: Publication gate
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+      tag: ${{ steps.check.outputs.tag }}
+      revision: ${{ needs.validate.outputs.revision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Evaluate publication gate and refuse historical publish trees
+        id: check
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::refusing non-semver tag $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # Historical "Build and Publish Docker Image" trees regain
+          # packages:write from their recorded workflow text. Never tag them.
+          if git grep -F "Build and Publish Docker Image" HEAD -- .github/workflows; then
+            echo "::error::refusing a tree that still contains the historical publish workflow title"
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          text = Path(".github/workflows/docker.yml").read_text(encoding="utf-8")
+          if re.search(r"(?m)^\s*packages:\s*write\s*$", text):
+              sys.exit("validation workflow must not hold packages:write")
+          PY
+
+          enabled="$(tr -d '[:space:]' < .github/publish-enabled)"
+          if [ "$enabled" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Publication gate is ON for $tag at ${{ needs.validate.outputs.revision }}"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Publication gate is OFF (.github/publish-enabled=$enabled). Validated $tag without pushing or creating a release."
+          fi
+
+  publish:
+    name: Publish GHCR image and GitHub release
+    needs: [validate, gate]
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Download tested image archive
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-image-${{ needs.validate.outputs.revision }}
+          path: ${{ runner.temp }}/bridge-release
+      - name: Download audit reports
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-audit-${{ needs.validate.outputs.revision }}
+          path: ${{ runner.temp }}/bridge-audit
+      - name: Verify archive identity matches the tested image
+        id: image
+        run: |
+          set -eu
+          python3 scripts/oci_identity.py \
+            --image "$RUNNER_TEMP/bridge-release/image.tar" \
+            --json > "$RUNNER_TEMP/image-identity.json"
+          digest="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("'"$RUNNER_TEMP"'/image-identity.json").read_text())["manifest_digest"])')"
+          expected="$(python3 -c 'import json,pathlib; print(json.loads(pathlib.Path("'"$RUNNER_TEMP"'/bridge-release/image-identity.json").read_text())["manifest_digest"])')"
+          if [ "$digest" != "$expected" ]; then
+            echo "::error::image archive digest changed between validate and publish"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Publishing digest $digest"
+      - name: Assemble corresponding source offer
+        run: |
+          set -eu
+          sh scripts/assemble-corresponding-source.sh \
+            "${{ needs.gate.outputs.tag }}" \
+            "$RUNNER_TEMP/corresponding-source"
+      - name: Log in to GHCR
+        run: |
+          set -eu
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Load and push the exact tested image
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -eu
+          docker load -i "$RUNNER_TEMP/bridge-release/image.tar"
+          src="$IMAGE:sha-$REVISION"
+          docker image inspect "$src" >/dev/null
+          remote_digest=""
+          for tag in "$TAG" latest "sha-$REVISION"; do
+            docker tag "$src" "$IMAGE:$tag"
+            push_log="$(docker push "$IMAGE:$tag")"
+            printf '%s\n' "$push_log"
+            pushed="$(printf '%s\n' "$push_log" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | tail -n1)"
+            test -n "$pushed"
+            if [ -z "$remote_digest" ]; then
+              remote_digest="$pushed"
+            elif [ "$pushed" != "$remote_digest" ]; then
+              echo "::error::tag $tag pushed $pushed but earlier tag pushed $remote_digest"
+              exit 1
+            fi
+          done
+          if [ "$remote_digest" != "$DIGEST" ]; then
+            echo "::error::registry digest $remote_digest does not match tested archive $DIGEST"
+            exit 1
+          fi
+      - name: Create GitHub release with notes and compliance assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -eu
+          notes="$RUNNER_TEMP/release-notes.md"
+          auto="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$REVISION" --jq .body)"
+          {
+            printf '%s\n' "## Container image"
+            printf '%s\n' ""
+            printf '%s\n' "- Registry: \`$IMAGE\`"
+            printf '%s\n' "- Tags: \`$TAG\`, \`latest\`, \`sha-$REVISION\`"
+            printf '%s\n' "- Digest: \`$DIGEST\`"
+            printf '%s\n' "- Architecture: \`linux/amd64\`"
+            printf '%s\n' ""
+            printf '%s\n' "Install with \`docker pull $IMAGE:$TAG\` (or \`:latest\`). See the README for Compose setup."
+            printf '%s\n' ""
+            printf '%s\n' "## Compliance assets"
+            printf '%s\n' ""
+            printf '%s\n' "- CycloneDX SBOM (\`sbom.cdx.json\`)"
+            printf '%s\n' "- Licence summary (\`licenses.json\`)"
+            printf '%s\n' "- \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`"
+            printf '%s\n' "- Corresponding source offer (\`*-corresponding-source.tar.gz\`)"
+            printf '%s\n' ""
+            printf '%s\n' "$auto"
+          } > "$notes"
+          bundle="$(echo "$RUNNER_TEMP/corresponding-source"/*-corresponding-source.tar.gz)"
+          gh release create "$TAG" \
+            --verify-tag \
+            --notes-file "$notes" \
+            "$RUNNER_TEMP/bridge-release/sbom.cdx.json" \
+            "$RUNNER_TEMP/bridge-release/licenses.json" \
+            LICENSE \
+            THIRD_PARTY_NOTICES.md \
+            "$bundle"

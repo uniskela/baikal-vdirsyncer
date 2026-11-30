@@ -4,8 +4,10 @@ name: Build, Test and Audit Image
 # scans for secrets, vulnerabilities and licences, and uploads audit
 # reports. It never logs in to a registry and never pushes to any registry.
 #
-# GHCR publication is deliberately disabled pending separate
-# authorisation. See docs/publication-status.md.
+# Ordinary pushes and pull requests stay read-only. The optional
+# workflow_call path can retain the tested AMD64 image archive for the
+# gated release workflow; that still does not publish. See
+# docs/publication-status.md and .github/publish-enabled.
 
 on:
   push:
@@ -13,6 +15,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      upload_image_archive:
+        description: Retain the tested AMD64 image archive for a gated release job
+        type: boolean
+        default: false
+    outputs:
+      revision:
+        description: Full commit SHA that was built and audited
+        value: ${{ jobs.build.outputs.revision }}
 
 permissions:
   contents: read
@@ -30,6 +42,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -186,3 +200,26 @@ jobs:
           name: release-audit-${{ steps.source.outputs.revision }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
+      - name: Preserve the tested image archive for gated release
+        if: ${{ inputs.upload_image_archive }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bridge-release"
+          docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" \
+            -o "$RUNNER_TEMP/bridge-release/image.tar"
+          python3 scripts/oci_identity.py \
+            --image "$RUNNER_TEMP/bridge-release/image.tar" \
+            --json > "$RUNNER_TEMP/bridge-release/image-identity.json"
+          cp "$RUNNER_TEMP/bridge-audit/sbom.cdx.json" \
+            "$RUNNER_TEMP/bridge-audit/licenses.json" \
+            "$RUNNER_TEMP/bridge-audit/findings.json" \
+            "$RUNNER_TEMP/bridge-release/"
+          cat "$RUNNER_TEMP/bridge-release/image-identity.json"
+      - name: Upload tested image archive for gated release
+        if: ${{ inputs.upload_image_archive }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-${{ steps.source.outputs.revision }}
+          path: ${{ runner.temp }}/bridge-release/
+          if-no-files-found: error
+          retention-days: 5
