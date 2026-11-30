@@ -53,20 +53,34 @@ def get_or_create(path):
         raise ValueError('Invalid stored secret')
     return value
 
+def _repair_generated_secret_dir(directory: Path) -> None:
+    """Chown Compose-managed secret volumes only (not host bind mounts)."""
+    if os.geteuid() != 0:
+        return
+    if directory.is_symlink():
+        raise RuntimeError(f'Refusing secret directory symlink: {directory}')
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chown(directory, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
+    os.chmod(directory, 0o755)
+    for child in directory.iterdir():
+        if child.is_symlink():
+            raise RuntimeError(f'Refusing symlinked secret: {child}')
+        if child.is_file():
+            os.chown(child, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
+            os.chmod(child, 0o640)
+
+
 def provision():
     password = get_or_create(LOCAL)
     get_or_create(FEED)
-    # Ensure non-root sync/feed roles can use secrets and writable volumes after
-    # upgrades from earlier root-owned deployments. Compose starts sync/feed as
-    # uid 10001 with cap_drop ALL, so ownership must be repaired here.
+    # Compose starts sync/feed as uid 10001 with cap_drop ALL. Ownership of
+    # Compose-managed secret volumes and nested sync-state/feeds must be
+    # repaired here (root). Host-mounted Apple credential files are never
+    # modified; operators chmod those bind mounts for uid 10001 themselves.
     if os.geteuid() == 0:
-        for directory in (LOCAL.parent, FEED.parent):
-            runtime.ensure_owned(directory, mode=0o755)
-            for child in directory.iterdir():
-                if child.is_file():
-                    os.chown(child, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
-                    os.chmod(child, 0o640)
-        runtime.prepare_sync_volumes(STATE, FEEDS)
+        _repair_generated_secret_dir(LOCAL.parent)
+        _repair_generated_secret_dir(FEED.parent)
+        runtime.migrate_writable_volumes(STATE, FEEDS)
         if LOCAL.stat().st_uid != runtime.BRIDGE_UID or FEED.stat().st_uid != runtime.BRIDGE_UID:
             raise RuntimeError('Failed to assign bridge ownership to generated secrets')
     DB.parent.mkdir(parents=True, exist_ok=True)
@@ -152,18 +166,21 @@ async def discover_and_create(username,password,names,local_password):
         return mappings,index
 
 def _password_fetch(pass_source, password):
-    """Materialize the Apple password under sync-state for vdirsyncer.
+    """Build vdirsyncer password.fetch without persisting into sync-state/feeds.
 
-    Works for both file-based and environment credentials so the password is
-    never passed through printenv, and remains readable after the privilege drop.
+    File-based credentials are read directly from the approved read-only mount.
+    Environment credentials are materialised only on tmpfs (/tmp) with mode 0600.
+    Any obsolete password left under sync-state by earlier builds is purged.
     """
-    del pass_source  # source is recorded by settings(); materialization is uniform.
-    STATE.mkdir(exist_ok=True)
-    materialised = STATE / '.icloud-app-password'
-    atomic_write(materialised, password + '\n')
-    if os.geteuid() == 0:
-        os.chown(materialised, runtime.BRIDGE_UID, runtime.BRIDGE_GID)
-    os.chmod(materialised, 0o600)
+    runtime.purge_obsolete_sync_state_password(STATE)
+    if pass_source == 'file':
+        path = runtime.resolve_credential_path(
+            'ICLOUD_APP_PASSWORD', 'ICLOUD_APP_PASSWORD_FILE', ICLOUD_PASS_FILE
+        )
+        if path is None:
+            raise RuntimeError('File credential source missing path')
+        return ['command', 'cat', str(path)]
+    materialised = runtime.materialize_password_tmpfs(password)
     return ['command', 'cat', str(materialised)]
 
 def sync():
@@ -200,17 +217,17 @@ _PRELOADED_SETTINGS = None
 
 
 def prepare_role(role):
-    # Secret mounts are read-only. Read them before the privilege drop so
-    # upgrades from root-owned files still work; setup also chowns when possible.
+    # Compose sets user 10001 for sync/feed. setup/migrate (root) must have
+    # already repaired nested volume ownership; we fail closed if not usable.
     global _PRELOADED_SETTINGS
     if role == 'feed':
         bridge._SECRET_CACHE['feed-token'] = FEED.read_text().strip()
         bridge.secret = lambda name: bridge._SECRET_CACHE.get(name) or FEED.read_text().strip()
     elif role == 'sync':
+        runtime.prepare_sync_volumes(STATE, FEEDS)
         _PRELOADED_SETTINGS = settings()
         bridge._SECRET_CACHE['baikal-password'] = LOCAL.read_text().strip()
-        runtime.prepare_sync_volumes(STATE, FEEDS)
-        # Materialize Apple password for vdirsyncer before drop when using env.
+        # Resolve Apple password fetch (file mount or tmpfs); never sync-state.
         _password_fetch(_PRELOADED_SETTINGS[4], _PRELOADED_SETTINGS[1])
     if role in {'sync', 'feed'}:
         runtime.drop_privileges()
@@ -220,6 +237,12 @@ def main():
     role = sys.argv[1]
     if role == 'setup':
         provision()
+        return
+    if role == 'migrate':
+        if os.geteuid() != 0:
+            raise SystemExit('migrate must run as root')
+        runtime.migrate_writable_volumes(STATE, FEEDS)
+        print('Writable volumes migrated for bridge uid', runtime.BRIDGE_UID, flush=True)
         return
     prepare_role(role)
     if role == 'feed':

@@ -53,7 +53,15 @@ At https://account.apple.com/ generate an app-specific password under Sign-In an
 nano config/vdirsyncer.ini
 ```
 
-Enter the app-specific password and Baïkal phonebox user's password in the prompts. Enter your Apple Account email in the local config. Keep read_only = true, conflict_resolution = "a wins", partial_sync = "revert". The wrapper rejects unexpected settings. Secret files are excluded from Git and Docker build context, protected by local permissions but not encrypted at rest. The sync and feed services run as UID/GID `10001`; ensure `secrets/*` are readable by that user (for example `chown 10001:10001 secrets/*`). Never send or commit them. Back up your calendars independently.
+Enter the app-specific password and Baïkal phonebox user's password in the prompts. Enter your Apple Account email in the local config. Keep read_only = true, conflict_resolution = "a wins", partial_sync = "revert". The wrapper rejects unexpected settings. Secret files are excluded from Git and Docker build context, protected by local permissions but not encrypted at rest. The sync and feed services run as UID/GID `10001`. Host bind-mounted `secrets/*` are not rewritten by migration; make them readable by that user (`chown 10001:10001 secrets/*` and `chmod 640 secrets/*`). Never send or commit them. Back up your calendars independently.
+
+Before the first start on volumes created by an older root-owned image, run the one-shot migrator (also a dependency of `sync` and `feed`):
+
+```bash
+docker compose run --rm migrate
+```
+
+Migration recursively repairs nested `sync_state` (including `mirror/*.items`) and `feeds` ownership for UID/GID `10001`, without following escaping symlinks and without modifying `./secrets`. It is idempotent. If migration did not succeed, sync refuses to start.
 
 ## 4. Select calendars and test
 
@@ -77,7 +85,7 @@ docker compose up -d feed
 
 Discovery fails without a prompt if a mapped iCloud calendar is missing. Correct the mapping and rerun discovery. If sync reports an invalid discovery cache, rerun discovery to refresh the cache and keep the existing item synchronization state. Do not use force-delete, repair or metadata sync. Test creation, modification, deletion, recurring/all-day events, DST and a local-only edit that must not reach Apple. Only then connect important calendars.
 
-The feed retains the last successful exports on failed sync or fetch. Files are individually atomically replaced; this is not a transactional snapshot or a backup. Removed Apple events ordinarily disappear from the replica. Investigate suspicious mass-deletion errors; never override them blindly.
+The feed retains the last successful exports on failed sync or fetch. Each file is replaced with an atomic rename after full staging; ICS files are replaced before `index.json`, then obsolete feeds are withdrawn. This is generation-ordered, not a single multi-file filesystem transaction or a backup. See [runtime-hardening.md](runtime-hardening.md). Removed Apple events ordinarily disappear from the replica. Investigate suspicious mass-deletion errors; never override them blindly.
 
 ```bash
 docker compose up -d sync
@@ -110,11 +118,14 @@ docker compose up -d sync
 
 Stop the worker before changing mappings and rerun discovery. Do not reuse aliases for different calendars without a clean migration. When removing a calendar for privacy, stop the feed first: replicas and stale caches remain until removed. After removal from mappings, successful publication removes old feed files, but Baïkal data and backups still need separate cleanup.
 
-Rotate a leaked feed token:
+Rotate a leaked feed token (stop feed first so old URLs stop serving):
 
 ```bash
+docker compose stop feed
 umask 077
 python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > secrets/feed-token
+chown 10001:10001 secrets/feed-token
+chmod 640 secrets/feed-token
 docker compose up -d --force-recreate feed
 ```
 

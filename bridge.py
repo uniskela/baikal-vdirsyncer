@@ -162,42 +162,46 @@ def fetch_export(uri, password):
 
 
 def publish(mappings, index=None):
-    """Atomically publish staged ICS feeds and optional index.
+    """Publish staged ICS feeds and optional index with generation-safe ordering.
 
-    A failed export leaves previous feeds and index intact. When index is
-    provided, feeds and index.json are replaced together. Calendars absent
-    from mappings are withdrawn (their .ics files are removed after a
-    successful publish).
+    Guarantees (not a single multi-file filesystem transaction):
+    - Every payload is fully staged and fsynced before any visible replace.
+    - Each individual replace uses an atomic rename (no truncated visible files).
+    - ICS files are replaced before index.json so the index never points at a
+      missing newly published file.
+    - Withdrawal of obsolete .ics files happens only after the index update.
+    - A crash mid-replace can leave a mixed generation of complete old/new
+      files; last-good content remains for files not yet replaced.
+    - A failed export before replace begins leaves previous feeds and index
+      intact.
     """
     password = secret('baikal-password')
-    staged = []
+    staged_ics = []
+    staged_index = None
     try:
         for alias, _, uri in mappings:
             data = fetch_export(uri, password)
             with tempfile.NamedTemporaryFile(dir=FEEDS, prefix='.staged-', delete=False) as f:
                 tmp = Path(f.name)
-                staged.append((tmp, FEEDS / (alias + '.ics')))
+                staged_ics.append((tmp, FEEDS / (alias + '.ics')))
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-        index_dest = None
         if index is not None:
             payload = json.dumps(index, ensure_ascii=False).encode()
             with tempfile.NamedTemporaryFile(dir=FEEDS, prefix='.staged-index-', delete=False) as f:
                 tmp = Path(f.name)
-                index_dest = FEEDS / 'index.json'
-                staged.append((tmp, index_dest))
+                staged_index = (tmp, FEEDS / 'index.json')
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-        for src, dest in staged:
+        # Visible replaces: ICS first, then index, then withdraw.
+        for src, dest in staged_ics:
             os.replace(src, dest)
-        keep = {dest for _, dest in staged}
-        for old in FEEDS.glob('*.ics'):
-            if old not in keep:
-                old.unlink()
-        # Withdrawals must not leave an obsolete index pointing at removed feeds.
-        if index is None and index_dest is None:
+        if staged_index is not None:
+            os.replace(staged_index[0], staged_index[1])
+        keep = {dest for _, dest in staged_ics}
+        if index is None:
             index_path = FEEDS / 'index.json'
             if index_path.is_file():
                 try:
@@ -210,9 +214,14 @@ def publish(mappings, index=None):
                                 if isinstance(entry, dict) and entry.get('file') in keep_names]
                     if filtered != current:
                         atomic_json(index_path, filtered)
+        for old in FEEDS.glob('*.ics'):
+            if old not in keep:
+                old.unlink()
     finally:
-        for src, _ in staged:
+        for src, _ in staged_ics:
             src.unlink(missing_ok=True)
+        if staged_index is not None:
+            staged_index[0].unlink(missing_ok=True)
 
 
 def atomic_json(path, data):
@@ -238,20 +247,64 @@ def sync_once():
 
 
 class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
-    """Limit concurrent feed handlers and apply socket timeouts."""
+    """Limit concurrent feed handlers; inactivity + absolute deadlines."""
 
     daemon_threads = True
     request_queue_size = runtime.MAX_FEED_CONNECTIONS
 
-    def __init__(self, address, handler, max_connections=runtime.MAX_FEED_CONNECTIONS):
+    def __init__(
+        self,
+        address,
+        handler,
+        max_connections=runtime.MAX_FEED_CONNECTIONS,
+        absolute_timeout=runtime.FEED_ABSOLUTE_TIMEOUT,
+        inactivity_timeout=runtime.FEED_REQUEST_TIMEOUT,
+    ):
         self._connection_slots = threading.BoundedSemaphore(max_connections)
+        self.absolute_timeout = absolute_timeout
+        self.inactivity_timeout = inactivity_timeout
+        # CPython sockets often lack __dict__; keep deadlines off-object.
+        self._deadlines = {}
+        self._deadlines_lock = threading.Lock()
         super().__init__(address, handler)
 
     def get_request(self):
         conn, addr = super().get_request()
-        conn.settimeout(runtime.FEED_REQUEST_TIMEOUT)
+        deadline = time.monotonic() + self.absolute_timeout
+        with self._deadlines_lock:
+            self._deadlines[id(conn)] = deadline
+        conn.settimeout(runtime.socket_timeout_for(deadline, self.inactivity_timeout))
         return conn, addr
 
+    def deadline_for(self, request):
+        with self._deadlines_lock:
+            return self._deadlines.get(id(request))
+
+    def clear_deadline(self, request):
+        with self._deadlines_lock:
+            self._deadlines.pop(id(request), None)
+
+    def _arm_absolute_deadline(self, request):
+        """Close the socket at the absolute deadline even if bytes keep arriving."""
+        deadline = self.deadline_for(request)
+        if deadline is None:
+            return
+
+        def killer():
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            for op in (
+                lambda: request.shutdown(socket.SHUT_RDWR),
+                request.close,
+            ):
+                try:
+                    op()
+                except OSError:
+                    pass
+            self.clear_deadline(request)
+
+        threading.Thread(target=killer, daemon=True).start()
     def process_request(self, request, client_address):
         if not self._connection_slots.acquire(blocking=False):
             try:
@@ -259,6 +312,7 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
             except OSError:
                 pass
             return
+        self._arm_absolute_deadline(request)
         try:
             super().process_request(request, client_address)
         except Exception:
@@ -272,16 +326,33 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
             self._connection_slots.release()
 
 
-def serve():
+def serve(bind=('0.0.0.0', 8090), absolute_timeout=None, inactivity_timeout=None):
     token = secret('feed-token')
     if not TOKEN.fullmatch(token):
         raise ValueError('Feed token must be generated by init-secrets.sh')
+    abs_timeout = runtime.FEED_ABSOLUTE_TIMEOUT if absolute_timeout is None else absolute_timeout
+    idle_timeout = runtime.FEED_REQUEST_TIMEOUT if inactivity_timeout is None else inactivity_timeout
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = runtime.FEED_HEADER_TIMEOUT
 
         def log_message(self, *args):
             pass  # The URL is a bearer secret; never log it.
+
+        def _refresh_timeout(self, inactivity):
+            deadline = self.server.deadline_for(self.request)
+            if deadline is None:
+                self.request.settimeout(inactivity)
+                return
+            self.request.settimeout(runtime.socket_timeout_for(deadline, inactivity))
+
+        def handle_one_request(self):
+            try:
+                self._refresh_timeout(self.timeout)
+            except TimeoutError:
+                self.close_connection = True
+                return
+            return super().handle_one_request()
 
         def do_HEAD(self):
             self.respond(send_body=False)
@@ -290,6 +361,11 @@ def serve():
             self.respond(send_body=True)
 
         def respond(self, send_body):
+            try:
+                self._refresh_timeout(self.timeout)
+            except TimeoutError:
+                self.close_connection = True
+                return
             match = re.fullmatch(
                 r'/ical/([A-Za-z0-9_-]{43})/([A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ics|index\.json)',
                 self.path,
@@ -322,32 +398,54 @@ def serve():
             self.end_headers()
             if not send_body:
                 return
-            # Stream the file; never load the whole calendar into memory.
             with path.open('rb') as handle:
                 while True:
+                    try:
+                        self._refresh_timeout(idle_timeout)
+                    except TimeoutError:
+                        self.close_connection = True
+                        return
                     chunk = handle.read(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
 
-    server = BoundedThreadingHTTPServer(('0.0.0.0', 8090), Handler)
+    server = BoundedThreadingHTTPServer(
+        bind,
+        Handler,
+        absolute_timeout=abs_timeout,
+        inactivity_timeout=idle_timeout,
+    )
     server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.serve_forever()
 
 
 def prepare_manual_runtime(role):
-    """Load secrets, repair writable volumes, then drop root."""
+    """Cache secrets and verify/migrate writable volumes; drop root if present."""
     if role == 'serve':
         preload_secrets('feed-token')
     else:
         preload_secrets('icloud-password', 'baikal-password')
+        # Fail closed unless volumes are writable by uid 10001 (or we are root
+        # and can migrate). Host-mounted secret files are never modified.
         runtime.prepare_sync_volumes(Path(STATUS_PATH), FEEDS)
     runtime.drop_privileges()
 
 
+def migrate_manual_volumes():
+    """Root-only ownership repair for manual Compose deployments."""
+    if os.geteuid() != 0:
+        raise RuntimeError('bridge.py migrate must run as root')
+    runtime.migrate_writable_volumes(Path(STATUS_PATH), FEEDS)
+    print('Manual volumes migrated for bridge uid', runtime.BRIDGE_UID, flush=True)
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else ''
-    # Drop privileges only for long-running Compose roles. One-shot
+    if command == 'migrate':
+        migrate_manual_volumes()
+        return
+    # Privilege drop only for long-running Compose roles. One-shot
     # list/discover/once keep the caller identity so synthetic tests and
     # interactive maintenance can use temporary configs.
     if command in {'loop', 'serve'}:
@@ -377,7 +475,7 @@ def main():
                 )
             time.sleep(interval)
     else:
-        raise SystemExit('Use list, discover, once, loop or serve')
+        raise SystemExit('Use list, discover, once, loop, serve or migrate')
 
 
 if __name__ == '__main__':

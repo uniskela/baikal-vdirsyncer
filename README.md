@@ -53,7 +53,7 @@ ICLOUD_CALENDARS='["Personal","Work"]'
 FEED_BIND=127.0.0.1
 ```
 
-Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain supported for compatibility, but file-based credentials are preferred so secrets are not stored in the container environment.
+Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain supported for compatibility, but file-based credentials are preferred. File mounts are read directly; environment passwords are materialised only on tmpfs for the process lifetime and are never written to `/sync-state` or `/feeds`. See [docs/runtime-hardening.md](docs/runtime-hardening.md).
 
 Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file or credential files.
 
@@ -146,7 +146,7 @@ Use that host IP instead of localhost in your subscription URLs. Restrict access
 
 - iCloud is the source of truth. The worker is configured with `read_only = true`, `conflict_resolution = "a wins"` and `partial_sync = "revert"`.
 - This is a client-side write restriction, not an Apple-enforced permission boundary. An Apple app-specific password is not limited to an individual calendar.
-- The Apple credential is supplied only to the sync service, but Docker administrators can inspect its environment. The database, calendar data and secrets are not encrypted at rest by this project.
+- The Apple credential is supplied only to the sync service. Prefer file mounts so the password is not present in the process environment. Docker administrators can still inspect mounts and env. The database, calendar data and secrets are not encrypted at rest by this project.
 - The feed token is shared across published calendars. Treat the full URL like a password; do not include it in public screenshots, issue reports or proxy access logs.
 - Calendar descriptions, addresses, meeting links and other event details are replicated without redaction.
 - Sync failures can leave last-known-good feeds available. This is a cache, not a backup or a guarantee of freshness.

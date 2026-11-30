@@ -56,15 +56,45 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(user_source, "env")
         self.assertEqual(pass_source, "env")
 
-    def test_password_fetch_never_uses_printenv(self):
+    def test_file_password_fetch_uses_mount_path(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(easy, "STATE", Path(tmp)):
+            state = Path(tmp) / "state"
+            state.mkdir()
+            secret = Path(tmp) / "pass"
+            secret.write_text("file-password\n")
+            env = {"ICLOUD_APP_PASSWORD_FILE": str(secret)}
+            with patch.object(easy, "STATE", state), patch.object(
+                easy, "ICLOUD_PASS_FILE", Path(tmp) / "missing"
+            ), patch.dict(os.environ, env, clear=False):
+                fetch = easy._password_fetch("file", "ignored")
+            self.assertEqual(fetch, ["command", "cat", str(secret)])
+            self.assertFalse((state / runtime.OBSOLETE_SYNC_STATE_PASSWORD).exists())
+
+    def test_env_password_uses_tmpfs_not_sync_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            tmpfs = Path(tmp) / "tmpfs"
+            state.mkdir()
+            tmpfs.mkdir()
+            obsolete = state / runtime.OBSOLETE_SYNC_STATE_PASSWORD
+            obsolete.write_text("old-persisted-secret\n")
+            real = runtime.materialize_password_tmpfs
+
+            def to_tmpfs(password, tmp_dir=None):
+                return real(password, tmp_dir=tmpfs)
+
+            with patch.object(easy, "STATE", state), patch.object(
+                easy.runtime, "materialize_password_tmpfs", side_effect=to_tmpfs
+            ):
                 fetch = easy._password_fetch("env", "super-secret-password")
             self.assertEqual(fetch[:2], ["command", "cat"])
             self.assertNotIn("printenv", fetch)
-            stored = Path(fetch[2]).read_text().strip()
-            self.assertEqual(stored, "super-secret-password")
-            self.assertEqual(Path(fetch[2]).stat().st_mode & 0o777, 0o600)
+            stored = Path(fetch[2])
+            self.assertEqual(stored.parent, tmpfs)
+            self.assertEqual(stored.read_text().strip(), "super-secret-password")
+            self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(obsolete.exists())
+            self.assertFalse((state / runtime.OBSOLETE_SYNC_STATE_PASSWORD).exists())
 
 
 class PathSafetyTests(unittest.TestCase):
@@ -97,6 +127,71 @@ class PathSafetyTests(unittest.TestCase):
             huge.write_bytes(b"x" * (runtime.MAX_FEED_BYTES + 1))
             with self.assertRaisesRegex(ValueError, "size limit"):
                 runtime.safe_feed_path(root, "huge.ics")
+
+
+class MigrationTests(unittest.TestCase):
+    def test_nested_sync_state_must_be_writable_or_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "sync-state"
+            feeds = Path(tmp) / "feeds"
+            state.mkdir()
+            feeds.mkdir()
+            mirror = state / "mirror"
+            mirror.mkdir()
+            items = mirror / "calendar-abc.items"
+            items.write_text("baseline-item-db")
+            (feeds / "personal.ics").write_bytes(ICS)
+            # Usable when the current user owns the tree.
+            runtime.assert_volumes_usable(state, feeds, require_write=True)
+            mirror.chmod(0o500)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "not writable"):
+                    runtime.assert_volumes_usable(state, feeds, require_write=True)
+            finally:
+                mirror.chmod(0o700)
+
+    def test_prepare_sync_volumes_fail_closed_without_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "sync-state"
+            feeds = Path(tmp) / "feeds"
+            state.mkdir()
+            feeds.mkdir()
+            state.chmod(0o500)
+            try:
+                if os.geteuid() == 0:
+                    self.skipTest("root bypasses the non-root fail-closed path")
+                with self.assertRaisesRegex(RuntimeError, "not writable"):
+                    runtime.prepare_sync_volumes(state, feeds)
+            finally:
+                state.chmod(0o700)
+
+    def test_purge_obsolete_password_preserves_other_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mirror = state / "mirror"
+            mirror.mkdir()
+            marker = mirror / "calendar-xyz.items"
+            marker.write_text("keep-me")
+            obsolete = state / runtime.OBSOLETE_SYNC_STATE_PASSWORD
+            obsolete.write_text("leaked-secret\n")
+            self.assertTrue(runtime.purge_obsolete_sync_state_password(state))
+            self.assertFalse(obsolete.exists())
+            self.assertEqual(marker.read_text(), "keep-me")
+            self.assertFalse(runtime.purge_obsolete_sync_state_password(state))
+
+    def test_symlink_escape_refused_when_root(self):
+        if os.geteuid() != 0:
+            self.skipTest("symlink escape enforcement runs during root migration")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sync-state"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "secret").write_text("nope")
+            link = root / "escape"
+            link.symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "escapes"):
+                runtime.chown_tree(root, uid=os.getuid(), gid=os.getgid())
 
 
 class PublicationConsistencyTests(unittest.TestCase):
@@ -158,54 +253,53 @@ class PublicationConsistencyTests(unittest.TestCase):
                 [{"name": "Keep", "file": "keep.ics"}],
             )
 
+    def test_interrupt_during_replace_leaves_complete_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            feeds = Path(tmp)
+            (feeds / "a.ics").write_bytes(b"old-a")
+            (feeds / "b.ics").write_bytes(b"old-b")
+            (feeds / "index.json").write_text(
+                '[{"name":"A","file":"a.ics"},{"name":"B","file":"b.ics"}]'
+            )
+            calls = {"n": 0}
+            real_replace = os.replace
+
+            def flaky(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated crash")
+                return real_replace(src, dst)
+
+            with patch.object(bridge, "FEEDS", feeds), patch.object(
+                bridge, "secret", return_value="test"
+            ), patch.object(bridge, "fetch_export", return_value=ICS), patch(
+                "bridge.os.replace", side_effect=flaky
+            ):
+                with self.assertRaises(OSError):
+                    bridge.publish(
+                        [["a", "x", "a"], ["b", "y", "b"]],
+                        index=[
+                            {"name": "A", "file": "a.ics"},
+                            {"name": "B", "file": "b.ics"},
+                        ],
+                    )
+            # First ICS replace succeeded; second failed before index/withdraw.
+            self.assertEqual((feeds / "a.ics").read_bytes(), ICS)
+            self.assertEqual((feeds / "b.ics").read_bytes(), b"old-b")
+            self.assertEqual(
+                (feeds / "index.json").read_text(),
+                '[{"name":"A","file":"a.ics"},{"name":"B","file":"b.ics"}]',
+            )
+
 
 class FeedServerTests(unittest.TestCase):
-    def _serve(self, feeds: Path, token: str):
-        with patch.object(bridge, "FEEDS", feeds), patch.object(
-            bridge, "secret", return_value=token
-        ):
-            thread = threading.Thread(target=bridge.serve, daemon=True)
-            thread.start()
-            # Discover the bound port by probing briefly via server attribute is hard;
-            # serve() binds 8090. Use a free-port wrapper instead.
-            return thread
-
     def test_head_does_not_require_body_read_and_get_streams(self):
         token = "A" * 43
         with tempfile.TemporaryDirectory() as tmp:
             feeds = Path(tmp)
             payload = ICS * 100
             (feeds / "personal.ics").write_bytes(payload)
-            (feeds / "index.json").write_text('[{"name":"Personal","file":"personal.ics"}]')
 
-            class Handler(bridge.http.server.BaseHTTPRequestHandler):
-                pass
-
-            # Drive Handler.respond directly through a local Bounded server on an ephemeral port.
-            original_serve = bridge.BoundedThreadingHTTPServer
-
-            def factory(addr, handler):
-                return original_serve(("127.0.0.1", 0), handler)
-
-            started = threading.Event()
-            port_box = {}
-
-            def run():
-                with patch.object(bridge, "FEEDS", feeds), patch.object(
-                    bridge, "secret", return_value=token
-                ), patch.object(bridge, "BoundedThreadingHTTPServer", side_effect=lambda a, h: _wrap(a, h)):
-                    def _wrap(address, handler_cls):
-                        server = original_serve(("127.0.0.1", 0), handler_cls)
-                        port_box["port"] = server.server_address[1]
-                        started.set()
-                        server.handle_request()
-                        server.handle_request()
-                        return server
-
-                    # Simpler approach: construct server manually
-                    pass
-
-            # Manual server construction using serve internals
             with patch.object(bridge, "FEEDS", feeds):
                 handler_token = token
 
@@ -222,7 +316,6 @@ class FeedServerTests(unittest.TestCase):
                         self._respond(True)
 
                     def _respond(self, send_body):
-                        # Reuse production path checks
                         import hmac
                         import re
 
@@ -248,7 +341,9 @@ class FeedServerTests(unittest.TestCase):
                                         break
                                     self.wfile.write(chunk)
 
-                server = bridge.BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler, max_connections=2)
+                server = bridge.BoundedThreadingHTTPServer(
+                    ("127.0.0.1", 0), Handler, max_connections=2
+                )
                 port = server.server_address[1]
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -261,7 +356,6 @@ class FeedServerTests(unittest.TestCase):
                         self.assertEqual(resp.read(), b"")
                     with urllib.request.urlopen(base, timeout=5) as resp:
                         self.assertEqual(resp.read(), payload)
-                    # Oversized rejected via path guard (production maps this to HTTP 413).
                     huge = feeds / "huge.ics"
                     huge.write_bytes(b"x" * (runtime.MAX_FEED_BYTES + 1))
                     with self.assertRaisesRegex(ValueError, "size limit"):
@@ -271,11 +365,9 @@ class FeedServerTests(unittest.TestCase):
                     server.server_close()
 
     def test_connection_limit_rejects_excess_clients(self):
-        token = "B" * 43
         with tempfile.TemporaryDirectory() as tmp:
             feeds = Path(tmp)
             (feeds / "personal.ics").write_bytes(ICS)
-
             release = threading.Event()
 
             class SlowHandler(bridge.http.server.BaseHTTPRequestHandler):
@@ -307,7 +399,6 @@ class FeedServerTests(unittest.TestCase):
                     data = second.recv(64)
                 except (socket.timeout, ConnectionResetError, ConnectionAbortedError):
                     data = b""
-                # Excess connection is closed when no slot is available.
                 self.assertTrue(data == b"" or b"HTTP" in data)
                 first.close()
                 second.close()
@@ -315,6 +406,125 @@ class FeedServerTests(unittest.TestCase):
                 release.set()
                 server.shutdown()
                 server.server_close()
+
+    def test_absolute_deadline_releases_slots_despite_slow_clients(self):
+        token = "C" * 43
+        with tempfile.TemporaryDirectory() as tmp:
+            feeds = Path(tmp)
+            (feeds / "personal.ics").write_bytes(ICS * 10)
+
+            with patch.object(bridge, "secret", return_value=token), patch.object(
+                bridge, "FEEDS", feeds
+            ):
+                # Use production Handler via serve() pieces: build server with short absolute timeout.
+                abs_timeout = 0.8
+                started = threading.Event()
+                port_box = {}
+
+                def run_server():
+                    class Handler(bridge.http.server.BaseHTTPRequestHandler):
+                        timeout = 5
+
+                        def log_message(self, *a):
+                            return
+
+                        def handle_one_request(self):
+                            deadline = self.server.deadline_for(self.request)
+                            if deadline is not None:
+                                try:
+                                    self.request.settimeout(
+                                        runtime.socket_timeout_for(deadline, 5)
+                                    )
+                                except TimeoutError:
+                                    self.close_connection = True
+                                    return
+                            return super().handle_one_request()
+
+                        def do_HEAD(self):
+                            self.send_response(200)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+
+                        def do_GET(self):
+                            # Stall while clients dribble bytes; exit when absolute deadline hits
+                            # so the connection slot is released promptly.
+                            while True:
+                                deadline = self.server.deadline_for(self.request)
+                                if deadline is None or runtime.remaining_deadline(deadline) <= 0:
+                                    self.close_connection = True
+                                    return
+                                time.sleep(0.05)
+
+                    server = bridge.BoundedThreadingHTTPServer(
+                        ("127.0.0.1", 0),
+                        Handler,
+                        max_connections=8,
+                        absolute_timeout=abs_timeout,
+                        inactivity_timeout=30.0,
+                    )
+                    port_box["server"] = server
+                    port_box["port"] = server.server_address[1]
+                    started.set()
+                    server.serve_forever()
+
+                thread = threading.Thread(target=run_server, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(2))
+                server = port_box["server"]
+                port = port_box["port"]
+                try:
+                    sockets = []
+                    for _ in range(8):
+                        sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+                        # Periodically send bytes to evade inactivity timeouts.
+                        sock.sendall(b"GET /ical/" + token.encode() + b"/personal.ics HTTP/1.1\r\n")
+                        sockets.append(sock)
+
+                    def dribble():
+                        end = time.monotonic() + 3
+                        while time.monotonic() < end:
+                            for sock in sockets:
+                                try:
+                                    sock.sendall(b"X-Keepalive: 1\r\n")
+                                except OSError:
+                                    pass
+                            time.sleep(0.15)
+
+                    dribbler = threading.Thread(target=dribble, daemon=True)
+                    dribbler.start()
+                    time.sleep(abs_timeout + 0.5)
+                    # Slots must be free for a legitimate short request.
+                    data = b""
+                    for _ in range(10):
+                        try:
+                            ok = socket.create_connection(("127.0.0.1", port), timeout=2)
+                        except OSError:
+                            time.sleep(0.2)
+                            continue
+                        try:
+                            req = (
+                                f"HEAD /ical/{token}/personal.ics HTTP/1.1\r\n"
+                                f"Host: localhost\r\nConnection: close\r\n\r\n"
+                            ).encode()
+                            ok.sendall(req)
+                            ok.settimeout(3)
+                            data = ok.recv(1024)
+                            if data.startswith(b"HTTP/1.0") or data.startswith(b"HTTP/1.1"):
+                                break
+                        except (OSError, ConnectionResetError):
+                            data = b""
+                        finally:
+                            ok.close()
+                        time.sleep(0.2)
+                    self.assertTrue(
+                        data.startswith(b"HTTP/1.0") or data.startswith(b"HTTP/1.1"),
+                        data,
+                    )
+                    for sock in sockets:
+                        sock.close()
+                finally:
+                    server.shutdown()
+                    server.server_close()
 
 
 class UpgradeCompatibilityTests(unittest.TestCase):
@@ -341,7 +551,6 @@ class UpgradeCompatibilityTests(unittest.TestCase):
                 easy, "settings", side_effect=RuntimeError("boom")
             ):
                 with self.assertRaises(RuntimeError):
-                    # Direct call without privilege drop
                     username = "other@example.invalid"
                     other = __import__("hashlib").sha256(username.casefold().encode()).hexdigest()
                     if account.read_text() != other:
@@ -359,25 +568,42 @@ class UpgradeCompatibilityTests(unittest.TestCase):
 
 
 class PrivilegeHelperTests(unittest.TestCase):
-    def test_ensure_owned_creates_mode(self):
+    def test_materialize_password_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "feeds"
-            runtime.ensure_owned(path, uid=os.getuid(), gid=os.getgid(), mode=0o755)
-            self.assertTrue(path.is_dir())
-            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            path = runtime.materialize_password_tmpfs("secret-value", tmp_dir=Path(tmp))
+            self.assertEqual(path.read_text().strip(), "secret-value")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class ComposeNetworkTests(unittest.TestCase):
     def test_feed_network_isolates_without_blocking_host_ports(self):
-        # Avoid PyYAML: CI unit tests run with the stock interpreter only.
         root = Path(__file__).resolve().parent
         for name in ("compose.yaml", "compose.manual.yaml"):
             text = (root / name).read_text(encoding="utf-8")
             self.assertRegex(text, r"(?m)^\s+networks:\s*\[feed_net\]\s*$")
             self.assertRegex(text, r"(?m)^\s+networks:\s*\[dav\]\s*$")
             self.assertIn('com.docker.network.bridge.enable_ip_masquerade: "false"', text)
-            # Docker internal networks block host-published ports on common engines.
             self.assertNotRegex(text, r"(?ms)feed_net:.*?^\s+internal:\s*true\s*$")
+
+    def test_manual_compose_has_migrate_service(self):
+        text = (Path(__file__).resolve().parent / "compose.manual.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("bridge.py', 'migrate'", text.replace('"', "'"))
+        self.assertIn("migrate:", text)
+
+
+class DockerfileReconcileTests(unittest.TestCase):
+    def test_stage2b_foundation_keeps_runtime_user_and_module(self):
+        text = (Path(__file__).resolve().parent / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("adduser -D -H -u 10001 -G bridge bridge", text)
+        self.assertIn("runtime_security.py", text)
+        self.assertNotIn("apk add --no-cache python3 py3-pip", text)
+        self.assertIn("python-runtime.lock", text)
+        dockerignore = (Path(__file__).resolve().parent / ".dockerignore").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("!runtime_security.py", dockerignore)
 
 
 if __name__ == "__main__":

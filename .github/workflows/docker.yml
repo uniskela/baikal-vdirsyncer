@@ -69,6 +69,38 @@ jobs:
           docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/easy.py setup
       - name: Test automatic and manual sync against synthetic CalDAV
         run: sh test-source.sh "$IMAGE:sha-$SOURCE_REVISION"
+      - name: Test nested baseline-volume migration
+        run: |
+          set -eu
+          # Realistic root-owned nested sync-state (mirror/*.items) + feeds + obsolete password.
+          docker run --rm --user 0 --entrypoint /bin/sh \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" -c '
+              set -eu
+              mkdir -p /sync-state/mirror /feeds
+              printf "baseline-items\n" > /sync-state/mirror/calendar-abc.items
+              printf "old\n" > /feeds/legacy.ics
+              printf "obsolete-secret\n" > /sync-state/.icloud-app-password
+              chown -R 0:0 /sync-state /feeds
+              chmod 700 /sync-state /sync-state/mirror
+              chmod 600 /sync-state/mirror/calendar-abc.items /sync-state/.icloud-app-password
+            '
+          docker run --rm --user 0 --entrypoint /opt/bridge-venv/bin/python \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/easy.py migrate
+          docker run --rm --user 10001:10001 --entrypoint /bin/sh \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state:ro" -v "$RUNNER_TEMP/mig-feeds:/feeds:ro" \
+            "$IMAGE:sha-$SOURCE_REVISION" -c '
+              set -eu
+              test "$(stat -c %u /sync-state/mirror/calendar-abc.items)" = "10001"
+              test "$(cat /sync-state/mirror/calendar-abc.items)" = "baseline-items"
+              test ! -e /sync-state/.icloud-app-password
+              test "$(stat -c %u /feeds)" = "10001"
+            '
+          # Manual migrate entrypoint path
+          docker run --rm --user 0 --entrypoint /opt/bridge-venv/bin/python \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/bridge.py migrate
       - name: Test local DAV and token-protected ICS end to end
         run: |
           set -eu
@@ -130,7 +162,7 @@ jobs:
           docker image inspect "$IMAGE:sha-$SOURCE_REVISION" --format '{{json .RootFS.Layers}}' > "$audit/layer-diffids.json"
           python3 -c 'import json,re,pathlib; refs=re.findall(r"(?m)^FROM (?:--platform=\S+ )?(\S+@sha256:[a-f0-9]{64}) ",pathlib.Path("Dockerfile").read_text()); assert len(refs)==2; print(json.dumps(refs))' > "$audit/base-digests.json"
           printf '%s\n' "$TRIVY" > "$audit/trivy-image.txt"
-          sha256sum Dockerfile build/* bridge.py dav_transport.py vdirsyncer-0.21.0.patch > "$audit/build-inputs.sha256"
+          sha256sum Dockerfile build/* bridge.py easy.py dav_transport.py runtime_security.py vdirsyncer-0.21.0.patch > "$audit/build-inputs.sha256"
           docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" -o "$RUNNER_TEMP/bridge-image.tar"
           tar -xOf "$RUNNER_TEMP/bridge-image.tar" manifest.json > "$audit/docker-save-manifest.json"
           scan() {

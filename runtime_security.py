@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from pathlib import Path
 
 BRIDGE_UID = 10001
@@ -12,9 +13,14 @@ BRIDGE_GROUP = "bridge"
 
 # Feed server bounds
 MAX_FEED_CONNECTIONS = 8
-FEED_REQUEST_TIMEOUT = 30.0
-FEED_HEADER_TIMEOUT = 15.0
+FEED_REQUEST_TIMEOUT = 30.0  # inactivity / per-socket timeout
+FEED_HEADER_TIMEOUT = 15.0  # inactivity while reading headers
+FEED_ABSOLUTE_TIMEOUT = 60.0  # hard deadline from accept, even if bytes keep arriving
 MAX_FEED_BYTES = 32 * 1024 * 1024
+
+# Legacy path written by the rejected Stage 2A candidate; never re-create.
+OBSOLETE_SYNC_STATE_PASSWORD = ".icloud-app-password"
+TMPFS_PASSWORD_NAME = ".icloud-app-password"
 
 
 def read_secret_file(path: Path) -> str:
@@ -28,13 +34,13 @@ def read_secret_file(path: Path) -> str:
 def resolve_credential(env_name: str, file_env_name: str, default_file: Path | None = None) -> tuple[str, str]:
     """Resolve a credential from a file (preferred) or environment variable.
 
-    Returns (value, source) where source is 'file' or 'env'.
+    Returns (value, source) where source is 'file' or 'env'. For file sources
+    the returned value is the secret text; callers that need the path should
+    re-resolve via resolve_credential_path.
     """
-    file_path = os.environ.get(file_env_name, "").strip()
-    if file_path:
-        return read_secret_file(Path(file_path)), "file"
-    if default_file is not None and default_file.is_file():
-        return read_secret_file(default_file), "file"
+    path = resolve_credential_path(env_name, file_env_name, default_file)
+    if path is not None:
+        return read_secret_file(path), "file"
     value = os.environ.get(env_name, "").strip()
     if value:
         return value, "env"
@@ -44,21 +50,139 @@ def resolve_credential(env_name: str, file_env_name: str, default_file: Path | N
     )
 
 
-def ensure_owned(path: Path, uid: int = BRIDGE_UID, gid: int = BRIDGE_GID, mode: int | None = None) -> None:
-    """Create a directory if needed and set ownership when running as root."""
-    path.mkdir(parents=True, exist_ok=True)
+def resolve_credential_path(
+    env_name: str, file_env_name: str, default_file: Path | None = None
+) -> Path | None:
+    """Return the approved credential file path, or None when using the env var."""
+    file_path = os.environ.get(file_env_name, "").strip()
+    if file_path:
+        return Path(file_path)
+    if default_file is not None and default_file.is_file():
+        return default_file
+    if os.environ.get(env_name, "").strip():
+        return None
+    raise ValueError(
+        f"Set {file_env_name} (recommended) or {env_name}; "
+        f"file-based credentials are preferred"
+    )
+
+
+def _same_volume_root(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def chown_tree(
+    root: Path,
+    uid: int = BRIDGE_UID,
+    gid: int = BRIDGE_GID,
+    *,
+    dir_mode: int | None = 0o700,
+    file_mode: int | None = None,
+) -> None:
+    """Recursively repair ownership under root without following symlinks.
+
+    Escapes (symlink leaving root) raise RuntimeError. Idempotent when already
+    owned by uid/gid. No-op when not running as root.
+    """
     if os.geteuid() != 0:
         return
-    os.chown(path, uid, gid)
-    if mode is not None:
-        os.chmod(path, mode)
+    root = root.resolve()
+    if not root.is_dir():
+        raise RuntimeError(f"Migration root is not a directory: {root}")
+    if root.is_symlink():
+        raise RuntimeError(f"Refusing to migrate through symlink root: {root}")
+
+    def _chown_path(path: Path, mode: int | None) -> None:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            target = path.resolve()
+            if not _same_volume_root(root, target):
+                raise RuntimeError(f"Symlink escapes migration volume: {path}")
+            # Do not follow: ownership of the link itself only.
+            os.lchown(path, uid, gid)
+            return
+        if st.st_uid != uid or st.st_gid != gid:
+            os.chown(path, uid, gid)
+        if mode is not None and (st.st_mode & 0o777) != mode:
+            os.chmod(path, mode)
+
+    _chown_path(root, dir_mode)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        # Skip and do not descend into symlink directories.
+        keep_dirs = []
+        for name in dirnames:
+            child = current / name
+            st = child.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                target = child.resolve()
+                if not _same_volume_root(root, target):
+                    raise RuntimeError(f"Symlink escapes migration volume: {child}")
+                os.lchown(child, uid, gid)
+                continue
+            if not _same_volume_root(root, child):
+                raise RuntimeError(f"Path escapes migration volume: {child}")
+            _chown_path(child, dir_mode)
+            keep_dirs.append(name)
+        dirnames[:] = keep_dirs
+        for name in filenames:
+            child = current / name
+            st = child.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                target = child.resolve()
+                if not _same_volume_root(root, target):
+                    raise RuntimeError(f"Symlink escapes migration volume: {child}")
+                os.lchown(child, uid, gid)
+                continue
+            if not _same_volume_root(root, child):
+                raise RuntimeError(f"Path escapes migration volume: {child}")
+            _chown_path(child, file_mode)
+
+
+def purge_obsolete_sync_state_password(sync_state: Path) -> bool:
+    """Remove a leftover Apple password file from sync-state if present.
+
+    Does not delete unrelated state. Returns True when a file was removed.
+    Historical volume backups may still contain prior copies.
+    """
+    obsolete = sync_state / OBSOLETE_SYNC_STATE_PASSWORD
+    if not obsolete.exists() and not obsolete.is_symlink():
+        return False
+    if obsolete.is_symlink() or not obsolete.is_file():
+        raise RuntimeError("Refusing to touch unexpected obsolete password path")
+    # Overwrite then unlink so residual blocks are less likely to retain the secret.
+    size = max(obsolete.stat().st_size, 1)
+    with obsolete.open("r+b", buffering=0) as handle:
+        handle.write(b"\0" * size)
+        handle.flush()
+        os.fsync(handle.fileno())
+    obsolete.unlink()
+    return True
+
+
+def materialize_password_tmpfs(password: str, tmp_dir: Path | None = None) -> Path:
+    """Write an Apple password to tmpfs only (default /tmp), mode 0600."""
+    base = Path(tmp_dir) if tmp_dir is not None else Path("/tmp")
+    if not base.is_dir():
+        raise RuntimeError("tmpfs credential directory missing")
+    path = base / TMPFS_PASSWORD_NAME
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        for child in path.iterdir():
-            os.chown(child, uid, gid)
-            if mode is not None and child.is_file():
-                os.chmod(child, mode)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(password + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        raise
+    os.chmod(path, 0o600)
+    if os.geteuid() == 0:
+        os.chown(path, BRIDGE_UID, BRIDGE_GID)
+    return path
 
 
 def drop_privileges(uid: int = BRIDGE_UID, gid: int = BRIDGE_GID) -> None:
@@ -72,13 +196,85 @@ def drop_privileges(uid: int = BRIDGE_UID, gid: int = BRIDGE_GID) -> None:
         raise RuntimeError("Failed to drop root privileges")
 
 
-def prepare_sync_volumes(sync_state: Path, feeds: Path) -> None:
-    """Ensure writable sync volumes are owned by the bridge user.
+def migrate_writable_volumes(sync_state: Path, feeds: Path) -> None:
+    """Idempotent ownership repair for sync-state and feeds (root only).
 
-    Read-only secret mounts are repaired by the setup service, not here.
+    Nested item databases (for example mirror/*.items) are included. Host
+    bind-mounted Apple/Baïkal secret files are never touched here.
     """
-    ensure_owned(sync_state, mode=0o700)
-    ensure_owned(feeds, mode=0o755)
+    if os.geteuid() != 0:
+        raise RuntimeError("Volume migration requires root")
+    sync_state.mkdir(parents=True, exist_ok=True)
+    feeds.mkdir(parents=True, exist_ok=True)
+    purge_obsolete_sync_state_password(sync_state)
+    chown_tree(sync_state, dir_mode=0o700, file_mode=None)
+    chown_tree(feeds, dir_mode=0o755, file_mode=None)
+    assert_volumes_usable(sync_state, feeds, require_write=True)
+
+
+def prepare_sync_volumes(sync_state: Path, feeds: Path) -> None:
+    """Repair writable volumes when root; otherwise verify usability fail-closed."""
+    sync_state.mkdir(parents=True, exist_ok=True)
+    feeds.mkdir(parents=True, exist_ok=True)
+    purge_obsolete_sync_state_password(sync_state)
+    if os.geteuid() == 0:
+        migrate_writable_volumes(sync_state, feeds)
+        return
+    assert_volumes_usable(sync_state, feeds, require_write=True)
+
+
+def assert_volumes_usable(sync_state: Path, feeds: Path, *, require_write: bool) -> None:
+    """Fail closed when the bridge user cannot use migrated volumes."""
+    if not sync_state.is_dir() or sync_state.is_symlink():
+        raise RuntimeError("sync-state is missing or unsafe")
+    if not feeds.is_dir() or feeds.is_symlink():
+        raise RuntimeError("feeds volume is missing or unsafe")
+    if not require_write:
+        return
+    probe = sync_state / ".bridge-write-probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise RuntimeError(
+            "sync-state is not writable by the bridge user; "
+            "run volume migration as root before starting sync"
+        ) from exc
+    # Nested item DB directories from baseline deployments must also be usable.
+    for dirpath, dirnames, filenames in os.walk(sync_state, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        for name in list(dirnames):
+            child = current / name
+            if child.is_symlink():
+                dirnames.remove(name)
+                continue
+            if not os.access(child, os.R_OK | os.X_OK):
+                raise RuntimeError(
+                    f"Nested sync-state directory is not accessible after migration: {child}"
+                )
+            if not os.access(child, os.W_OK):
+                raise RuntimeError(
+                    f"Nested sync-state directory is not writable after migration: {child}"
+                )
+        for name in filenames:
+            child = current / name
+            if child.is_symlink():
+                continue
+            if not os.access(child, os.R_OK):
+                raise RuntimeError(
+                    f"Nested sync-state file is not readable after migration: {child}"
+                )
+
+
+def remaining_deadline(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def socket_timeout_for(deadline: float, inactivity: float) -> float:
+    rem = remaining_deadline(deadline)
+    if rem <= 0:
+        raise TimeoutError("Feed absolute request deadline exceeded")
+    return min(inactivity, rem)
 
 
 def safe_feed_path(feeds_root: Path, name: str) -> Path:

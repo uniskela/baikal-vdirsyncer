@@ -2,6 +2,19 @@ name: icloud-phonebox
 x-image: &image
   image: ${BRIDGE_IMAGE:-ghcr.io/uniskela/baikal-vdirsyncer:latest}
 services:
+  # One-shot root migration for upgrades from root-owned sync_state/feeds.
+  # Does not touch host-mounted ./secrets bind mounts.
+  migrate:
+    <<: *image
+    user: '0:0'
+    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py', 'migrate']
+    restart: 'no'
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - sync_state:/sync-state
+      - feeds:/feeds
   baikal:
     <<: *image
     restart: unless-stopped
@@ -18,7 +31,11 @@ services:
     user: '10001:10001'
     init: true
     restart: unless-stopped
-    depends_on: [baikal]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      baikal:
+        condition: service_started
     healthcheck:
       disable: true
     read_only: true
@@ -43,6 +60,9 @@ services:
     user: '10001:10001'
     init: true
     restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
