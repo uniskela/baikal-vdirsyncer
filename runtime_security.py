@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,7 +21,7 @@ MAX_FEED_BYTES = 32 * 1024 * 1024
 
 # Legacy path written by the rejected Stage 2A candidate; never re-create.
 OBSOLETE_SYNC_STATE_PASSWORD = ".icloud-app-password"
-TMPFS_PASSWORD_NAME = ".icloud-app-password"
+TMPFS_PASSWORD_PREFIX = ".icloud-app-password-"
 
 
 def read_secret_file(path: Path) -> str:
@@ -165,23 +166,32 @@ def purge_obsolete_sync_state_password(sync_state: Path) -> bool:
 
 
 def materialize_password_tmpfs(password: str, tmp_dir: Path | None = None) -> Path:
-    """Write an Apple password to tmpfs only (default /tmp), mode 0600."""
+    """Write an Apple password to tmpfs only (default /tmp), mode 0600.
+
+    Uses a per-process filename so root pre-drop materialisation cannot leave a
+    root-owned fixed path that later blocks the bridge user.
+    """
     base = Path(tmp_dir) if tmp_dir is not None else Path("/tmp")
     if not base.is_dir():
         raise RuntimeError("tmpfs credential directory missing")
-    path = base / TMPFS_PASSWORD_NAME
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, name = tempfile.mkstemp(
+        prefix=f"{TMPFS_PASSWORD_PREFIX}{os.getuid()}-",
+        dir=str(base),
+        text=True,
+    )
+    path = Path(name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(password + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if os.geteuid() == 0:
+            os.chown(path, BRIDGE_UID, BRIDGE_GID)
+            os.chmod(path, 0o600)
     except Exception:
-        Path(path).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
         raise
-    os.chmod(path, 0o600)
-    if os.geteuid() == 0:
-        os.chown(path, BRIDGE_UID, BRIDGE_GID)
     return path
 
 

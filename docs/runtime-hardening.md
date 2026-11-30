@@ -51,7 +51,7 @@ File-based passwords are passed to vdirsyncer as `password.fetch = ["command",
 
 Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain
 supported for compatibility. When the password comes from the environment it is
-materialised only on tmpfs (`/tmp/.icloud-app-password`, mode `0600`) for the
+materialised only on tmpfs under `/tmp` (per-process file, mode `0600`) for the
 life of the container process. Container recreation clears tmpfs. Volume
 backups of `/sync-state` and `/feeds` do not contain newly materialised Apple
 passwords.
