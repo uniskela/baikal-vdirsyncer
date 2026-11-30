@@ -6,7 +6,7 @@
 
 Subscribe to your Apple calendars from applications that accept ICS URLs without enabling public iCloud calendar sharing. Designed for trusted home networks, self-hosted dashboards and applications such as [PhoneBox](https://github.com/ersinkoc/phonebox).
 
-> Early-stage project. The initial Docker builds have passed and the maintainer has successfully deployed and used the iCloud-to-ICS integration with PhoneBox. Broader compatibility and security testing are ongoing.
+> **v0.1.0 source release.** Install by building the image locally from this repository. Prebuilt GHCR images are not part of this release (publication remains frozen). Supported architecture: **linux/amd64** only. See [docs/source-release-v0.1.0.md](docs/source-release-v0.1.0.md).
 
 ## Features
 
@@ -30,7 +30,9 @@ flowchart LR
 
 The Compose stack includes a one-time setup service and three long-running services: Baïkal, sync worker and feed server. All use the same Linux AMD64 container image.
 
-## Quick start
+## Quick start (local build)
+
+Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted **AMD64** host, outbound HTTPS to iCloud, and a checkout of this repository. No GHCR login is required.
 
 ### 1. Create an Apple app-specific password
 
@@ -38,13 +40,31 @@ Sign in at [account.apple.com](https://account.apple.com/) and select **Sign-In 
 
 For stronger isolation, consider a separate Apple Account with view-only shares of only the calendars you want to replicate.
 
-### 2. Configure Docker Compose
+### 2. Check out the source and build the image
 
-Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted AMD64 host, and outbound HTTPS access to iCloud.
+```bash
+git clone https://github.com/uniskela/baikal-vdirsyncer.git
+cd baikal-vdirsyncer
+git checkout 45ec6404a064de4eb67cbd0d00617442ed82c2b4   # or the v0.1.0 tag when published
+docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
+```
 
-Download [compose.yaml](compose.yaml) into a directory on your Docker host. Create a file named `.env` beside it.
+Compose references `ghcr.io/uniskela/baikal-vdirsyncer:latest`. Tagging the locally built image with that name avoids any registry pull.
 
-**Recommended:** mount Apple credentials as files and point Compose at them:
+### 3. Configure credentials and Compose
+
+Work in a deployment directory (the clone itself is fine). Create `.env` beside `compose.yaml`.
+
+**Recommended:** file-based Apple credentials (readable by UID `10001`):
+
+```bash
+mkdir -p secrets
+umask 077
+printf '%s' 'your-apple-id@example.com' > secrets/icloud-username
+printf '%s' 'your-app-specific-password' > secrets/icloud-password
+chown 10001:10001 secrets/icloud-username secrets/icloud-password
+chmod 640 secrets/icloud-username secrets/icloud-password
+```
 
 ```dotenv
 ICLOUD_USERNAME_FILE=/run/icloud-credentials/username
@@ -53,26 +73,25 @@ ICLOUD_CALENDARS='["Personal","Work"]'
 FEED_BIND=127.0.0.1
 ```
 
-Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain supported for compatibility, but file-based credentials are preferred. File mounts are read directly; environment passwords are materialised only on tmpfs for the process lifetime and are never written to `/sync-state` or `/feeds`. See [docs/runtime-hardening.md](docs/runtime-hardening.md).
+Uncomment the credential volume mounts under the `sync` service in `compose.yaml` (they are documented there), or add:
 
-Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit your actual `.env` file or credential files.
+```yaml
+# under services.sync.volumes
+- ./secrets/icloud-username:/run/icloud-credentials/username:ro
+- ./secrets/icloud-password:/run/icloud-credentials/password:ro
+```
 
-The GHCR package is currently private pending public distribution review. Authorized users can authenticate with a GitHub classic personal access token with `read:packages` and access to the package before pulling. Public source users can build the image locally with a checkout of the repository using the same tag referenced by Compose:
+Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain supported for compatibility. Prefer files: they are read from the mount; env passwords are materialised only on tmpfs for each sync and wiped afterwards. See [docs/runtime-hardening.md](docs/runtime-hardening.md).
+
+Use exact, unique calendar display names from iCloud. Start with a disposable test calendar. Never commit `.env` or `secrets/`.
+
+### 4. Start the stack
 
 ```bash
-docker build -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
 docker compose up -d --pull never
 ```
 
-### 3. Start the stack
-
-For the prebuilt image:
-
-```bash
-docker compose up -d
-```
-
-Portainer and similar Compose managers can use the same Compose file and environment variables. Private registry access must be configured when required.
+`--pull never` keeps Compose on your local image. Portainer and similar managers can use the same Compose file after the image is built and tagged on that host.
 
 Baïkal's database, local credentials and feed token are created automatically. Check initialization and synchronization:
 
@@ -82,12 +101,12 @@ docker compose logs --tail=50 setup sync
 
 A successful sync reports `Sync succeeded: N calendar(s)`.
 
-### 4. Get your ICS subscription URLs
+### 5. Get your ICS subscription URLs
 
 Retrieve the generated token privately:
 
 ```bash
-docker compose exec feed cat /feed-secrets/feed-token
+docker compose exec --user 10001 feed cat /feed-secrets/feed-token
 ```
 
 Open this URL in your browser (replace the placeholder token):
@@ -137,7 +156,7 @@ The worker waits 300 seconds after each completed sync. The feed server listens 
 Set `FEED_BIND` to your Docker host's reserved LAN IP only when remote clients need access. Recreate the feed service:
 
 ```bash
-docker compose up -d --force-recreate feed
+docker compose up -d --pull never --force-recreate feed
 ```
 
 Use that host IP instead of localhost in your subscription URLs. Restrict access with Docker-aware firewall rules or network ACLs. Prefer internal HTTPS with a trusted certificate, or an encrypted tunnel such as Tailscale Serve restricted to authorized devices. Do not use router port forwarding, public tunnels or Tailscale Funnel. Plain HTTP exposes calendar data and the token to network observers.
@@ -154,7 +173,7 @@ Use that host IP instead of localhost in your subscription URLs. Restrict access
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and further precautions.
 
-## Maintenance and troubleshooting
+## Maintenance, updates and troubleshooting
 
 | Problem | Action |
 | --- | --- |
@@ -164,14 +183,18 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and further precautio
 | Events appear stale | Check the last successful sync message and the client's refresh interval. |
 | Apple account changed | Create a fresh deployment with separate volumes; account changes are intentionally refused on an existing replica. |
 
-To update after reviewing the image changes:
+### Update from source (v0.1.0)
+
+There is no published GHCR image for this release. Update by rebuilding from a reviewed commit:
 
 ```bash
-docker compose pull
-docker compose up -d --no-build
+git fetch origin
+git checkout 45ec6404a064de4eb67cbd0d00617442ed82c2b4   # or a newer reviewed tag/commit
+docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
+docker compose up -d --pull never --force-recreate
 ```
 
-Use a reviewed image digest or commit-specific tag where possible. Back up your local configuration and volumes securely. Stop Baïkal and the sync worker for consistent SQLite backups. Never use `docker compose down -v` unless intentionally deleting the replica and credentials.
+Back up your local configuration and volumes securely. Stop Baïkal and the sync worker for consistent SQLite backups. Never use `docker compose down -v` unless intentionally deleting the replica and credentials.
 
 ## Development and contributing
 
@@ -182,7 +205,7 @@ python -m unittest -v
 docker compose config --quiet
 ```
 
-The GitHub Actions workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning. Synthetic CalDAV tests exercise automatic and manual replication and check the methods and credential destinations observed by the fixtures. A separate test runs local Baïkal and checks token-protected ICS delivery. To run the synthetic CalDAV tests against a locally built image, use `sh test-source.sh IMAGE_TAG`. The suite uses a temporary TLS certificate and an isolated container with no external network. Live iCloud interoperability and broader platform compatibility still require verification.
+The GitHub Actions workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning. It does **not** push images (publication freeze). Synthetic CalDAV tests exercise automatic and manual replication. To run them against a locally built image, use `sh test-source.sh IMAGE_TAG`. Live iCloud interoperability and broader platform compatibility still require verification.
 
 The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
 
@@ -195,5 +218,4 @@ This project integrates independently maintained software:
 - [vdirsyncer](https://github.com/pimutils/vdirsyncer) 0.21.0 — CalDAV synchronization (BSD-3-Clause).
 - [sabre/dav](https://github.com/sabre-io/dav) — DAV server and ICS export support.
 
-The original bridge code and documentation are licensed under [MIT](LICENSE). Upstream software remains subject to its respective licence terms. See [third-party notices and distribution requirements](THIRD_PARTY_NOTICES.md). Public container redistribution compliance remains pending. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.
-
+The original bridge code and documentation are licensed under [MIT](LICENSE). Upstream software remains subject to its respective licence terms. See [third-party notices and distribution requirements](THIRD_PARTY_NOTICES.md). **Prebuilt public container redistribution is not part of v0.1.0**; build locally from source. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.

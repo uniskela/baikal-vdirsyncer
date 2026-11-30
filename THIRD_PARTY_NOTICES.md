@@ -17,7 +17,11 @@ The Dockerfile applies [vdirsyncer-0.21.0.patch](vdirsyncer-0.21.0.patch) to the
 
 ## Distribution boundary
 
-The source repository and Dockerfile may be made available independently of the prebuilt GHCR image. A user may build a private image locally by fetching upstream components. Do **not** make the project's prebuilt GHCR package public until the following are complete for the exact published image digest:
+The **v0.1.0** release is source-only: build a private image locally from the
+pinned commit (see [docs/source-release-v0.1.0.md](docs/source-release-v0.1.0.md)).
+The source repository and Dockerfile may be made available independently of any
+prebuilt GHCR image. Do **not** make the project's prebuilt GHCR package public
+until the following are complete for the exact published image digest:
 
 - Inventory every distributed component and its licence (including base layers and transitive packages).
 - Preserve applicable copyright notices and licence texts in the distribution.
