@@ -43,12 +43,12 @@ RUN --network=none --mount=type=bind,from=apk-inputs,source=/apks,target=/apks \
 
 FROM runtime AS python-deps
 ADD --checksum=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13 https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl /tmp/pip.whl
-RUN --mount=type=bind,source=build/python-runtime.lock,target=/tmp/python-runtime.lock \
+RUN --mount=type=bind,source=build,target=/locks \
     python3 -m venv --without-pip /opt/bridge-venv \
     && unzip -q /tmp/pip.whl -d /tmp/pip \
     && PYTHONPATH=/tmp/pip PIP_CONFIG_FILE=/dev/null /opt/bridge-venv/bin/python -B -m pip install \
         --no-index --only-binary=:all: --require-hashes --no-compile --no-cache-dir \
-        -r /tmp/python-runtime.lock
+        -r /locks/python-runtime.lock -r "/locks/python-$(apk --print-arch).lock"
 
 FROM runtime
 RUN --network=none --mount=type=bind,from=php-deps,source=/build/vendor,target=/vendor \

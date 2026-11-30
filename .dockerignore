@@ -14,4 +14,4 @@
 !build/alpine-*.sha256
 !build/composer.json
 !build/composer.lock
-!build/python-runtime.lock
+!build/python-*.lock
