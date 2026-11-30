@@ -9,7 +9,7 @@ The MIT licence in this repository applies to the original bridge code and its d
 | Container base | bfren/baikal:baikal0.13.0-3.0.5 | [Image metadata](https://hub.docker.com/r/bfren/baikal); [build source](https://github.com/bfren/docker-baikal) |
 | sabre/dav | bundled with Baïkal | [BSD-3-Clause source](https://github.com/sabre-io/dav) |
 
-The upstream Baïkal project declares GPL-3.0-only in its release composer metadata; some individual legacy headers refer to GPLv2-or-later. Preserve the original notices. The container also includes transitive Python, PHP and Alpine system dependencies under their own licences.
+The upstream Baïkal project declares GPL-3.0-only in its release composer metadata; some individual legacy headers refer to GPLv2-or-later. Preserve the original notices. The container also includes transitive Python, PHP and Alpine system dependencies under their own licences. The [dependency build and audit record](docs/dependency-hardening.md) identifies the pinned package and source revisions, including the replacement Twig and Symfony YAML sources, and describes the retained licence inventory.
 
 ## vdirsyncer 0.21.0 patch
 
