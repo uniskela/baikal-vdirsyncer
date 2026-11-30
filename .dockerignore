@@ -10,3 +10,8 @@
 !THIRD_PARTY_NOTICES.md
 !licenses/
 !licenses/vdirsyncer.txt
+!build/
+!build/alpine-*.sha256
+!build/composer.json
+!build/composer.lock
+!build/python-*.lock

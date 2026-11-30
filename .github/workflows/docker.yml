@@ -23,10 +23,11 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/uniskela/baikal-vdirsyncer
+  TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -35,11 +36,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Record the audited source revision
+        id: source
+        run: |
+          revision="$(git rev-parse HEAD)"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_REVISION=$revision" >> "$GITHUB_ENV"
       - name: Scan Git history for secrets
         run: |
           docker run --rm --network none \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
-            -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             git --redact --no-banner --log-opts="--all" /repo
       - name: Run unit tests
         run: python3 -m unittest -v
@@ -50,15 +58,17 @@ jobs:
           docker compose -f compose.manual.yaml -f compose.build.yaml config --quiet
       - name: Build image
         run: |
-          docker build --platform linux/amd64 \
+          mkdir -p "$RUNNER_TEMP/bridge-audit"
+          docker buildx build --load --metadata-file "$RUNNER_TEMP/bridge-audit/build-metadata.json" \
+            --platform linux/amd64 \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --tag "$IMAGE:sha-$GITHUB_SHA" .
+            --label "org.opencontainers.image.revision=${SOURCE_REVISION}" \
+            --tag "$IMAGE:sha-$SOURCE_REVISION" .
       - name: Smoke-test automatic Baikal provisioning
         run: |
-          docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$GITHUB_SHA" /opt/bridge/easy.py setup
+          docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/easy.py setup
       - name: Test automatic and manual sync against synthetic CalDAV
-        run: sh test-source.sh "$IMAGE:sha-$GITHUB_SHA"
+        run: sh test-source.sh "$IMAGE:sha-$SOURCE_REVISION"
       - name: Test local DAV and token-protected ICS end to end
         run: |
           set -eu
@@ -66,7 +76,7 @@ jobs:
           {
             printf 'services:\n'
             for service in setup baikal sync feed; do
-              printf '  %s:\n    image: %s\n' "$service" "$IMAGE:sha-$GITHUB_SHA"
+              printf '  %s:\n    image: %s\n' "$service" "$IMAGE:sha-$SOURCE_REVISION"
             done
           } > "$override"
           compose() { docker compose -f compose.yaml -f "$override" "$@"; }
@@ -80,22 +90,35 @@ jobs:
       - name: Verify vdirsyncer
         run: |
           docker run --rm --entrypoint /opt/bridge-venv/bin/vdirsyncer \
-            "$IMAGE:sha-$GITHUB_SHA" --version
+            "$IMAGE:sha-$SOURCE_REVISION" --version
+      - name: Verify installed dependency copies
+        run: |
+          docker run --rm --network none -i --entrypoint /bin/sh "$IMAGE:sha-$SOURCE_REVISION" \
+            -es < scripts/check-runtime-dependencies.sh > "$RUNNER_TEMP/bridge-audit/runtime-dependencies.txt"
       - name: Generate image audit reports
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/bridge-audit"
-          docker image inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{.Id}}' > "$RUNNER_TEMP/bridge-audit/image-id.txt"
-          # BuildKit need not register the base image in the local image store.
-          # The digest-pinned FROM is the actual build input, not a later tag lookup.
-          python3 -c 'import json,re,pathlib; ref=pathlib.Path("Dockerfile").read_text().splitlines()[0].split()[1]; assert re.search(r"@sha256:[0-9a-f]{64}$",ref); print(json.dumps([ref]))' > "$RUNNER_TEMP/bridge-audit/base-digests.json"
-          docker save --platform linux/amd64 "$IMAGE:sha-$GITHUB_SHA" -o "$RUNNER_TEMP/bridge-image.tar"
-          docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
-            -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
-            image --input /image.tar --scanners vuln,license --format json --output /out/findings.json --exit-code 0
-          docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
-            -v "$RUNNER_TEMP/bridge-audit:/out" aquasec/trivy:0.76.2 \
-            image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
+          audit="$RUNNER_TEMP/bridge-audit"
+          cache="$RUNNER_TEMP/trivy-cache"
+          mkdir -p "$cache"
+          docker image inspect "$IMAGE:sha-$SOURCE_REVISION" --format '{{.Id}}' > "$audit/image-id.txt"
+          docker image inspect "$IMAGE:sha-$SOURCE_REVISION" --format '{{json .RootFS.Layers}}' > "$audit/layer-diffids.json"
+          python3 -c 'import json,re,pathlib; refs=re.findall(r"(?m)^FROM (?:--platform=\S+ )?(\S+@sha256:[a-f0-9]{64}) ",pathlib.Path("Dockerfile").read_text()); assert len(refs)==2; print(json.dumps(refs))' > "$audit/base-digests.json"
+          printf '%s\n' "$TRIVY" > "$audit/trivy-image.txt"
+          sha256sum Dockerfile build/* bridge.py dav_transport.py vdirsyncer-0.21.0.patch > "$audit/build-inputs.sha256"
+          docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" -o "$RUNNER_TEMP/bridge-image.tar"
+          tar -xOf "$RUNNER_TEMP/bridge-image.tar" manifest.json > "$audit/docker-save-manifest.json"
+          scan() {
+            docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
+              -v "$audit:/out" -v "$cache:/cache" "$TRIVY" --cache-dir /cache "$@"
+          }
+          scan image --input /image.tar --scanners vuln,license --format json --output /out/findings.json --exit-code 0
+          scan image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
+          cp "$cache/db/metadata.json" "$audit/trivy-db.json"
+          (cd "$cache/db" && sha256sum trivy.db) > "$audit/trivy-db.sha256"
+          expected="$(jq -er '.[0].Config | split("/")[-1] | rtrimstr(".json") | "sha256:" + .' "$audit/docker-save-manifest.json")"
+          jq -e --arg config "$expected" --slurpfile layers "$audit/layer-diffids.json" \
+            '.Metadata.ImageID == $config and .Metadata.DiffIDs == $layers[0]' "$audit/findings.json"
           rm "$RUNNER_TEMP/bridge-image.tar"
           python3 scripts/summarise-licenses.py \
             "$RUNNER_TEMP/bridge-audit/findings.json" \
@@ -103,6 +126,6 @@ jobs:
       - name: Upload image audit reports for manual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-audit-${{ github.sha }}
+          name: release-audit-${{ steps.source.outputs.revision }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error

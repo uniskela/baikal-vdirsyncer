@@ -1,0 +1,46 @@
+{
+    "name": "sabre/baikal",
+    "type": "project",
+    "description": "Baïkal is a lightweight CalDAV + CardDAV server based on PHP, SQLite or MySQL, and SabreDAV",
+    "keywords": [
+        "Project",
+        "Server",
+        "Calendar",
+        "Contact",
+        "WebDAV",
+        "CalDAV",
+        "CardDAV",
+        "iCalendar",
+        "lightweight"
+    ],
+    "homepage": "https://sabre.io/baikal/",
+    "license": "GPL-3.0-only",
+    "require": {
+        "php": "^8.2",
+        "sabre/dav": "~4.7.1",
+        "twig/twig": "^3.31.1",
+        "symfony/yaml": "~7.4.8",
+        "twbs/bootstrap": "~5.3.8",
+        "fortawesome/font-awesome": "~7.3.1",
+        "components/jquery": "~4.0.0",
+        "ext-dom": "*",
+        "ext-pdo": "*",
+        "ext-zlib": "*"
+    },
+    "replace": {
+        "jeromeschneider/baikal": "self.version"
+    },
+    "autoload": {
+        "psr-0": {
+            "Baikal": "Core/Frameworks/",
+            "Flake": "Core/Frameworks/",
+            "Formal": "Core/Frameworks/"
+        }
+    },
+    "support": {
+        "source": "https://github.com/sabre-io/Baikal"
+    },
+    "config": {
+        "allow-plugins": false
+    }
+}

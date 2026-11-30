@@ -34,6 +34,8 @@ def seed():
             time.sleep(2)
     else:
         raise RuntimeError('Baikal DAV did not become ready')
+    status, page, _ = request('http://baikal/admin/')
+    assert status == 200 and b'Web Admin' in page and b'type="password"' in page
     uri = base + 'ci-test/'
     body = b'<?xml version="1.0"?><C:mkcalendar xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:set><D:prop><D:displayname>CI test</D:displayname></D:prop></D:set></C:mkcalendar>'
     request(uri, 'MKCALENDAR', body, {**auth,'Content-Type':'application/xml'})
