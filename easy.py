@@ -165,13 +165,18 @@ async def discover_and_create(username,password,names,local_password):
             index.append({'name':name,'file':alias+'.ics'})
         return mappings,index
 
+_TMPFS_PASSWORD_PATH = None
+
+
 def _password_fetch(pass_source, password):
     """Build vdirsyncer password.fetch without persisting into sync-state/feeds.
 
     File-based credentials are read directly from the approved read-only mount.
-    Environment credentials are materialised only on tmpfs (/tmp) with mode 0600.
+    Environment credentials are materialised only on tmpfs (/tmp) with mode 0600,
+    reusing one path for the process lifetime until wiped after sync.
     Any obsolete password left under sync-state by earlier builds is purged.
     """
+    global _TMPFS_PASSWORD_PATH
     runtime.purge_obsolete_sync_state_password(STATE)
     if pass_source == 'file':
         path = runtime.resolve_credential_path(
@@ -180,8 +185,16 @@ def _password_fetch(pass_source, password):
         if path is None:
             raise RuntimeError('File credential source missing path')
         return ['command', 'cat', str(path)]
-    materialised = runtime.materialize_password_tmpfs(password)
+    materialised = runtime.materialize_password_tmpfs(password, path=_TMPFS_PASSWORD_PATH)
+    _TMPFS_PASSWORD_PATH = materialised
     return ['command', 'cat', str(materialised)]
+
+
+def _wipe_tmpfs_password():
+    global _TMPFS_PASSWORD_PATH
+    runtime.wipe_password_tmpfs(_TMPFS_PASSWORD_PATH)
+    _TMPFS_PASSWORD_PATH = None
+
 
 def sync():
     username, password, names, _user_source, pass_source = _PRELOADED_SETTINGS or settings()
@@ -196,22 +209,26 @@ def sync():
         atomic_write(account,digest)
     mappings,index = asyncio.run(asyncio.wait_for(discover_and_create(username,password,names,local_password), timeout=120))
     password_fetch = _password_fetch(pass_source, password)
-    cfg = configparser.ConfigParser(interpolation=None)
-    cfg['general'] = {'status_path':json.dumps(str(STATE)+'/')}
-    cfg['pair mirror'] = {k:json.dumps(v) for k,v in dict(a='icloud',b='baikal',collections=mappings,conflict_resolution='a wins',partial_sync='revert').items()}
-    cfg['storage icloud'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':APPLE_URL,'username':username,
-        'password.fetch':password_fetch,'read_only':True,'item_types':['VEVENT']}.items()}
-    cfg['storage baikal'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':LOCAL_URL,'username':'phonebox',
-        'password.fetch':['command','cat',str(LOCAL)],'auth':'basic','read_only':False,'item_types':['VEVENT']}.items()}
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp)/'config'
-        with path.open('w') as f: cfg.write(f)
-        for cmd in ('discover','sync'):
-            bridge.run_vdir([cmd,'mirror'], path, timeout=900, stdin=subprocess.DEVNULL)
-    # Preserve last successful feeds on sync/export failure; publish feeds+index together.
-    bridge.secret = lambda name: local_password
-    bridge.publish(mappings, index=index)
-    print('Sync succeeded:',len(index),'calendar(s)',flush=True)
+    try:
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg['general'] = {'status_path':json.dumps(str(STATE)+'/')}
+        cfg['pair mirror'] = {k:json.dumps(v) for k,v in dict(a='icloud',b='baikal',collections=mappings,conflict_resolution='a wins',partial_sync='revert').items()}
+        cfg['storage icloud'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':APPLE_URL,'username':username,
+            'password.fetch':password_fetch,'read_only':True,'item_types':['VEVENT']}.items()}
+        cfg['storage baikal'] = {k:json.dumps(v) for k,v in {'type':'caldav','url':LOCAL_URL,'username':'phonebox',
+            'password.fetch':['command','cat',str(LOCAL)],'auth':'basic','read_only':False,'item_types':['VEVENT']}.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'config'
+            with path.open('w') as f: cfg.write(f)
+            for cmd in ('discover','sync'):
+                bridge.run_vdir([cmd,'mirror'], path, timeout=900, stdin=subprocess.DEVNULL)
+        # Preserve last successful feeds on sync/export failure; publish feeds+index together.
+        bridge.secret = lambda name: local_password
+        bridge.publish(mappings, index=index)
+        print('Sync succeeded:',len(index),'calendar(s)',flush=True)
+    finally:
+        if pass_source == 'env':
+            _wipe_tmpfs_password()
 
 _PRELOADED_SETTINGS = None
 
@@ -227,8 +244,8 @@ def prepare_role(role):
         runtime.prepare_sync_volumes(STATE, FEEDS)
         _PRELOADED_SETTINGS = settings()
         bridge._SECRET_CACHE['baikal-password'] = LOCAL.read_text().strip()
-        # Resolve Apple password fetch (file mount or tmpfs); never sync-state.
-        _password_fetch(_PRELOADED_SETTINGS[4], _PRELOADED_SETTINGS[1])
+        # Do not materialise Apple passwords here; sync() writes tmpfs only for
+        # the duration of vdirsyncer and wipes afterwards.
     if role in {'sync', 'feed'}:
         runtime.drop_privileges()
 

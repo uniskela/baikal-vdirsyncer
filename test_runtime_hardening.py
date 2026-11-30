@@ -80,21 +80,66 @@ class CredentialTests(unittest.TestCase):
             obsolete.write_text("old-persisted-secret\n")
             real = runtime.materialize_password_tmpfs
 
-            def to_tmpfs(password, tmp_dir=None):
-                return real(password, tmp_dir=tmpfs)
+            def to_tmpfs(password, tmp_dir=None, path=None):
+                return real(password, tmp_dir=tmpfs, path=path)
 
+            easy._TMPFS_PASSWORD_PATH = None
             with patch.object(easy, "STATE", state), patch.object(
                 easy.runtime, "materialize_password_tmpfs", side_effect=to_tmpfs
             ):
                 fetch = easy._password_fetch("env", "super-secret-password")
-            self.assertEqual(fetch[:2], ["command", "cat"])
-            self.assertNotIn("printenv", fetch)
-            stored = Path(fetch[2])
-            self.assertEqual(stored.parent, tmpfs)
-            self.assertEqual(stored.read_text().strip(), "super-secret-password")
-            self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
-            self.assertFalse(obsolete.exists())
-            self.assertFalse((state / runtime.OBSOLETE_SYNC_STATE_PASSWORD).exists())
+                again = easy._password_fetch("env", "super-secret-password")
+                self.assertEqual(fetch[:2], ["command", "cat"])
+                self.assertNotIn("printenv", fetch)
+                stored = Path(fetch[2])
+                self.assertEqual(stored, Path(again[2]))
+                self.assertEqual(stored.parent, tmpfs)
+                self.assertEqual(stored.read_text().strip(), "super-secret-password")
+                self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(obsolete.exists())
+                easy._wipe_tmpfs_password()
+                self.assertFalse(stored.exists())
+                self.assertIsNone(easy._TMPFS_PASSWORD_PATH)
+
+    def test_sync_wipes_tmpfs_password_after_run(self):
+        from unittest.mock import AsyncMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            tmpfs = Path(tmp) / "tmpfs"
+            feeds = Path(tmp) / "feeds"
+            state.mkdir()
+            tmpfs.mkdir()
+            feeds.mkdir()
+            (Path(tmp) / "baikal-password").write_text("local\n")
+            path_box = {}
+            real = runtime.materialize_password_tmpfs
+
+            def to_tmpfs(password, tmp_dir=None, path=None):
+                created = real(password, tmp_dir=tmpfs, path=path)
+                path_box["path"] = created
+                return created
+
+            easy._TMPFS_PASSWORD_PATH = None
+            with patch.object(easy, "STATE", state), patch.object(
+                easy, "FEEDS", feeds
+            ), patch.object(easy, "LOCAL", Path(tmp) / "baikal-password"), patch.object(
+                easy, "_PRELOADED_SETTINGS",
+                ("user@example.invalid", "secret", None, "env", "env"),
+            ), patch.object(
+                easy.runtime, "materialize_password_tmpfs", side_effect=to_tmpfs
+            ), patch.object(
+                bridge, "_SECRET_CACHE", {"baikal-password": "local"}
+            ), patch.object(
+                easy, "discover_and_create", new_callable=AsyncMock,
+                return_value=([["a", "b", "a"]], [{"name": "A", "file": "a.ics"}]),
+            ), patch.object(bridge, "run_vdir"), patch.object(
+                bridge, "publish"
+            ), patch.object(bridge, "FEEDS", feeds):
+                easy.sync()
+            self.assertIn("path", path_box)
+            self.assertFalse(path_box["path"].exists())
+            self.assertIsNone(easy._TMPFS_PASSWORD_PATH)
 
 
 class PathSafetyTests(unittest.TestCase):
@@ -525,6 +570,79 @@ class FeedServerTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     server.server_close()
+
+    def test_deadline_timers_do_not_accumulate_across_requests(self):
+        token = "D" * 43
+        with tempfile.TemporaryDirectory() as tmp:
+            feeds = Path(tmp)
+            (feeds / "personal.ics").write_bytes(ICS)
+
+            class Handler(bridge.http.server.BaseHTTPRequestHandler):
+                timeout = 2
+
+                def log_message(self, *a):
+                    return
+
+                def do_HEAD(self):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_GET(self):
+                    while True:
+                        deadline = self.server.deadline_for(self.request)
+                        if deadline is None or runtime.remaining_deadline(deadline) <= 0:
+                            self.close_connection = True
+                            return
+                        time.sleep(0.05)
+
+            server = bridge.BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                Handler,
+                max_connections=4,
+                absolute_timeout=0.6,
+                inactivity_timeout=30.0,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                before = threading.active_count()
+                for _ in range(20):
+                    req = (
+                        f"HEAD /ical/{token}/personal.ics HTTP/1.1\r\n"
+                        f"Host: localhost\r\nConnection: close\r\n\r\n"
+                    ).encode()
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                        sock.sendall(req)
+                        sock.settimeout(2)
+                        sock.recv(256)
+                time.sleep(0.3)
+                after = threading.active_count()
+                # Timers must be cancelled; allow a small amount of noise only.
+                self.assertLessEqual(after, before + 3, (before, after))
+                self.assertEqual(len(server._deadline_timers), 0)
+
+                # Slow client still hits the absolute deadline.
+                slow = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    slow.sendall(
+                        b"GET /ical/" + token.encode() + b"/personal.ics HTTP/1.1\r\n"
+                    )
+                    end = time.monotonic() + 2.0
+                    while time.monotonic() < end:
+                        try:
+                            slow.sendall(b"X-Keepalive: 1\r\n")
+                        except OSError:
+                            break
+                        time.sleep(0.1)
+                    time.sleep(0.3)
+                    self.assertEqual(len(server._deadline_timers), 0)
+                finally:
+                    slow.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 class UpgradeCompatibilityTests(unittest.TestCase):

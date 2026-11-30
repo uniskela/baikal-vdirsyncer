@@ -51,10 +51,10 @@ File-based passwords are passed to vdirsyncer as `password.fetch = ["command",
 
 Environment variables `ICLOUD_USERNAME` and `ICLOUD_APP_PASSWORD` remain
 supported for compatibility. When the password comes from the environment it is
-materialised only on tmpfs under `/tmp` (per-process file, mode `0600`) for the
-life of the container process. Container recreation clears tmpfs. Volume
-backups of `/sync-state` and `/feeds` do not contain newly materialised Apple
-passwords.
+materialised only on tmpfs under `/tmp` (reused per-process path, mode `0600`)
+for the duration of each sync and wiped afterwards. Container recreation also
+clears tmpfs. Volume backups of `/sync-state` and `/feeds` do not contain newly
+materialised Apple passwords.
 
 An obsolete password file at `/sync-state/.icloud-app-password` from an earlier
 candidate build is wiped and removed during migration. **Historical backups of
@@ -149,5 +149,10 @@ From baseline deployments that wrote root-owned volumes:
   rules for stronger containment.
 - Publication ordering is best-effort across multiple files, not one atomic
   directory swap (the feeds path is a volume mount point).
+- Feed connection slots are capped at eight. Excess connects are closed
+  immediately, but a burst of clients that each hold a slot until the absolute
+  deadline can still exhaust the pool for up to `FEED_ABSOLUTE_TIMEOUT` and
+  delay legitimate requests until a slot frees. Prefer keeping the feed on a
+  private `FEED_BIND` and reverse-proxy rate limits if abuse is a concern.
 - Historical Actions runs that published images remain a residual registry
   risk controlled by GHCR write ACLs (see `docs/publication-status.md`).

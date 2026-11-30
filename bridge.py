@@ -263,8 +263,9 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
         self._connection_slots = threading.BoundedSemaphore(max_connections)
         self.absolute_timeout = absolute_timeout
         self.inactivity_timeout = inactivity_timeout
-        # CPython sockets often lack __dict__; keep deadlines off-object.
+        # CPython sockets often lack __dict__; keep deadlines/timers off-object.
         self._deadlines = {}
+        self._deadline_timers = {}
         self._deadlines_lock = threading.Lock()
         super().__init__(address, handler)
 
@@ -280,20 +281,22 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
         with self._deadlines_lock:
             return self._deadlines.get(id(request))
 
-    def clear_deadline(self, request):
+    def _cancel_deadline_timer(self, request):
+        """Cancel the absolute-deadline timer and drop deadline bookkeeping."""
         with self._deadlines_lock:
+            timer = self._deadline_timers.pop(id(request), None)
             self._deadlines.pop(id(request), None)
+        if timer is not None:
+            timer.cancel()
 
     def _arm_absolute_deadline(self, request):
         """Close the socket at the absolute deadline even if bytes keep arriving."""
         deadline = self.deadline_for(request)
         if deadline is None:
             return
+        delay = max(0.0, deadline - time.monotonic())
 
         def killer():
-            delay = deadline - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
             for op in (
                 lambda: request.shutdown(socket.SHUT_RDWR),
                 request.close,
@@ -302,9 +305,16 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
                     op()
                 except OSError:
                     pass
-            self.clear_deadline(request)
+            with self._deadlines_lock:
+                self._deadline_timers.pop(id(request), None)
+                self._deadlines.pop(id(request), None)
 
-        threading.Thread(target=killer, daemon=True).start()
+        timer = threading.Timer(delay, killer)
+        timer.daemon = True
+        with self._deadlines_lock:
+            self._deadline_timers[id(request)] = timer
+        timer.start()
+
     def process_request(self, request, client_address):
         if not self._connection_slots.acquire(blocking=False):
             try:
@@ -316,6 +326,7 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except Exception:
+            self._cancel_deadline_timer(request)
             self._connection_slots.release()
             raise
 
@@ -323,6 +334,7 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._cancel_deadline_timer(request)
             self._connection_slots.release()
 
 

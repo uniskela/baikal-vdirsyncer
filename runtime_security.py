@@ -165,21 +165,37 @@ def purge_obsolete_sync_state_password(sync_state: Path) -> bool:
     return True
 
 
-def materialize_password_tmpfs(password: str, tmp_dir: Path | None = None) -> Path:
+def materialize_password_tmpfs(
+    password: str, tmp_dir: Path | None = None, path: Path | None = None
+) -> Path:
     """Write an Apple password to tmpfs only (default /tmp), mode 0600.
 
-    Uses a per-process filename so root pre-drop materialisation cannot leave a
-    root-owned fixed path that later blocks the bridge user.
+    When ``path`` is provided, rewrite that file in place (reuse). Otherwise a
+    per-process filename is created so root pre-drop materialisation cannot leave
+    a root-owned fixed path that later blocks the bridge user.
     """
     base = Path(tmp_dir) if tmp_dir is not None else Path("/tmp")
     if not base.is_dir():
         raise RuntimeError("tmpfs credential directory missing")
+    if path is not None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(password + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(path, 0o600)
+            if os.geteuid() == 0:
+                os.chown(path, BRIDGE_UID, BRIDGE_GID)
+        except Exception:
+            raise
+        return path
     fd, name = tempfile.mkstemp(
         prefix=f"{TMPFS_PASSWORD_PREFIX}{os.getuid()}-",
         dir=str(base),
         text=True,
     )
-    path = Path(name)
+    created = Path(name)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -187,12 +203,32 @@ def materialize_password_tmpfs(password: str, tmp_dir: Path | None = None) -> Pa
             handle.flush()
             os.fsync(handle.fileno())
         if os.geteuid() == 0:
-            os.chown(path, BRIDGE_UID, BRIDGE_GID)
-            os.chmod(path, 0o600)
+            os.chown(created, BRIDGE_UID, BRIDGE_GID)
+            os.chmod(created, 0o600)
     except Exception:
-        path.unlink(missing_ok=True)
+        created.unlink(missing_ok=True)
         raise
-    return path
+    return created
+
+
+def wipe_password_tmpfs(path: Path | None) -> None:
+    """Overwrite and unlink a tmpfs Apple password file if present."""
+    if path is None:
+        return
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        size = max(path.stat().st_size, 1)
+        with path.open("r+b", buffering=0) as handle:
+            handle.write(b"\0" * size)
+            handle.flush()
+            os.fsync(handle.fileno())
+        path.unlink(missing_ok=True)
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def drop_privileges(uid: int = BRIDGE_UID, gid: int = BRIDGE_GID) -> None:
