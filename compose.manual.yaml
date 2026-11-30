@@ -2,6 +2,19 @@ name: icloud-phonebox
 x-image: &image
   image: ${BRIDGE_IMAGE:-ghcr.io/uniskela/baikal-vdirsyncer:latest}
 services:
+  # One-shot root migration for upgrades from root-owned sync_state/feeds.
+  # Does not touch host-mounted ./secrets bind mounts.
+  migrate:
+    <<: *image
+    user: '0:0'
+    entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py', 'migrate']
+    restart: 'no'
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - sync_state:/sync-state
+      - feeds:/feeds
   baikal:
     <<: *image
     restart: unless-stopped
@@ -15,10 +28,14 @@ services:
     <<: *image
     entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
     command: ['loop']
-    user: '0:0'
+    user: '10001:10001'
     init: true
     restart: unless-stopped
-    depends_on: [baikal]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      baikal:
+        condition: service_started
     healthcheck:
       disable: true
     read_only: true
@@ -28,6 +45,7 @@ services:
     environment:
       SYNC_INTERVAL: '300'
       PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: /opt/bridge
     volumes:
       - ./config:/bridge-config:ro
       - ./secrets/icloud-password:/run/bridge-secrets/icloud-password:ro
@@ -39,9 +57,12 @@ services:
     <<: *image
     entrypoint: ['/opt/bridge-venv/bin/python', '/opt/bridge/bridge.py']
     command: ['serve']
-    user: '0:0'
+    user: '10001:10001'
     init: true
     restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -50,6 +71,7 @@ services:
       disable: true
     environment:
       PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: /opt/bridge
     ports:
       - '${FEED_BIND:-127.0.0.1}:${FEED_PORT:-8090}:8090'
     volumes:
@@ -58,7 +80,12 @@ services:
     networks: [feed_net]
 networks:
   dav: {}
-  feed_net: {}
+  # Dedicated network; not internal (that blocks host port publish). Disable
+  # Docker NAT masquerade to restrict unnecessary feed egress.
+  feed_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 volumes:
   baikal_config: {}
   baikal_data: {}

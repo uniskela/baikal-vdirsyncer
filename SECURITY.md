@@ -11,10 +11,11 @@ Please report potential vulnerabilities privately through GitHub's private vulne
 ## Operational precautions
 
 - Never publish the feed, Baïkal admin or DAV endpoint to the internet.
-- Use an Apple app-specific password and preferably a separate account with view-only calendar shares.
-- Keep `.env`, Docker volumes, backups and subscription URLs private. Docker administrators can inspect container environments.
+- Prefer file-based Apple credentials (`ICLOUD_*_FILE`) over environment variables. File mounts are read directly; environment passwords are materialised only on tmpfs, never under `/sync-state` or `/feeds`. Historical sync-state backups from an earlier candidate may still contain a leftover password file—treat them as secret and rotate if needed. Use an Apple app-specific password and preferably a separate account with view-only calendar shares. See [docs/runtime-hardening.md](docs/runtime-hardening.md).
+- Keep `.env`, credential files, Docker volumes, backups and subscription URLs private. Docker administrators can inspect container environments when env-based secrets are used.
 - Use trusted HTTPS or an encrypted tunnel for remote clients; disable or redact proxy logs containing feed URLs.
-- If a token leaks, stop the feed service immediately. Rotate the stored token and recreate the feed service before restoring access. Revoking the Apple password alone does not invalidate cached ICS URLs.
+- If a token leaks, stop the feed service immediately. Rotate the stored token and recreate the feed service before restoring access. Revoking the Apple password alone does not invalidate cached ICS URLs. See [docs/runtime-hardening.md](docs/runtime-hardening.md).
+- Withdrawn calendars are removed from published feeds after the next successful sync; obsolete feed URLs must 404. Stop the feed first when removing calendars for privacy reasons.
 - Test against a disposable calendar before using important data. Do not bypass vdirsyncer's deletion safeguards.
 - Review upstream dependencies, licences and container changes before distributing or deploying updates.
 

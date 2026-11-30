@@ -18,6 +18,9 @@ services:
       - baikal_data:/data
       - local_secrets:/local-secrets
       - feed_secrets:/feed-secrets
+      # Repair ownership for non-root sync/feed on upgrades from root-owned volumes.
+      - sync_state:/sync-state
+      - feeds:/feeds
 
   baikal:
     image: *image
@@ -33,7 +36,8 @@ services:
   sync:
     image: *image
     entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, sync]
-    user: "0:0"
+    # Non-root from process start. cap_drop ALL prevents in-process setuid.
+    user: "10001:10001"
     init: true
     restart: unless-stopped
     depends_on:
@@ -50,19 +54,25 @@ services:
     environment:
       ICLOUD_USERNAME: ${ICLOUD_USERNAME:-}
       ICLOUD_APP_PASSWORD: ${ICLOUD_APP_PASSWORD:-}
+      ICLOUD_USERNAME_FILE: ${ICLOUD_USERNAME_FILE:-}
+      ICLOUD_APP_PASSWORD_FILE: ${ICLOUD_APP_PASSWORD_FILE:-}
       ICLOUD_CALENDARS: ${ICLOUD_CALENDARS:-}
       SYNC_INTERVAL: "300"
       PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /opt/bridge
     volumes:
       - local_secrets:/local-secrets:ro
       - sync_state:/sync-state
       - feeds:/feeds
+      # Optional file-based Apple credentials (recommended):
+      # - ./secrets/icloud-username:/run/icloud-credentials/username:ro
+      # - ./secrets/icloud-password:/run/icloud-credentials/password:ro
     networks: [dav]
 
   feed:
     image: *image
     entrypoint: [/opt/bridge-venv/bin/python, /opt/bridge/easy.py, feed]
-    user: "0:0"
+    user: "10001:10001"
     init: true
     restart: unless-stopped
     depends_on:
@@ -74,6 +84,9 @@ services:
     security_opt: [no-new-privileges:true]
     healthcheck:
       disable: true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /opt/bridge
     ports:
       - "${FEED_BIND:-127.0.0.1}:8090:8090"
     volumes:
@@ -83,7 +96,13 @@ services:
 
 networks:
   dav: {}
-  feed_net: {}
+  # Dedicated network keeps feed off the DAV plane. Docker's "internal: true"
+  # blocks host-published ports, so egress is restricted by disabling NAT
+  # masquerade instead (published FEED_BIND ports still work).
+  feed_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   baikal_config: {}
