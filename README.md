@@ -45,9 +45,13 @@ For stronger isolation, consider a separate Apple Account with view-only shares 
 ```bash
 git clone https://github.com/uniskela/baikal-vdirsyncer.git
 cd baikal-vdirsyncer
-git checkout 45ec6404a064de4eb67cbd0d00617442ed82c2b4   # or the v0.1.0 tag when published
+git checkout v0.1.0   # annotated tag on the final merged source tip (includes release docs)
 docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
 ```
+
+Until the tag exists, check out the merge commit on `main` that includes the
+source-release documentation (runtime baseline `45ec640` plus those docs). Do
+not build only `45ec640` if you want the published v0.1.0 documentation set.
 
 Compose references `ghcr.io/uniskela/baikal-vdirsyncer:latest`. Tagging the locally built image with that name avoids any registry pull.
 
@@ -55,15 +59,22 @@ Compose references `ghcr.io/uniskela/baikal-vdirsyncer:latest`. Tagging the loca
 
 Work in a deployment directory (the clone itself is fine). Create `.env` beside `compose.yaml`.
 
-**Recommended:** file-based Apple credentials (readable by UID `10001`):
+**Recommended:** file-based Apple credentials created interactively (readable by UID `10001`). Avoid putting the password on the command line or in shell history:
 
 ```bash
 mkdir -p secrets
 umask 077
-printf '%s' 'your-apple-id@example.com' > secrets/icloud-username
-printf '%s' 'your-app-specific-password' > secrets/icloud-password
-chown 10001:10001 secrets/icloud-username secrets/icloud-password
+read -r -p "Apple Account email: " ICLOUD_USER
+printf '%s' "$ICLOUD_USER" > secrets/icloud-username
+read -r -s -p "App-specific password: " ICLOUD_PASS; echo
+printf '%s' "$ICLOUD_PASS" > secrets/icloud-password
+unset ICLOUD_USER ICLOUD_PASS
 chmod 640 secrets/icloud-username secrets/icloud-password
+# Sync/feed run as UID/GID 10001 and must read these host bind mounts.
+# Use sudo when your login user cannot chown to 10001 (typical on Linux).
+# Rootless Docker or Docker Desktop may map UIDs differently—ensure the
+# container user can read the files.
+sudo chown 10001:10001 secrets/icloud-username secrets/icloud-password
 ```
 
 ```dotenv
@@ -189,7 +200,7 @@ There is no published GHCR image for this release. Update by rebuilding from a r
 
 ```bash
 git fetch origin
-git checkout 45ec6404a064de4eb67cbd0d00617442ed82c2b4   # or a newer reviewed tag/commit
+git checkout v0.1.0   # or a newer reviewed tag / main tip that includes release docs
 docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
 docker compose up -d --pull never --force-recreate
 ```
