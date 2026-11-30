@@ -54,17 +54,24 @@ re-runs, tag pushes to old SHAs, or historical dispatches. Do not re-run
 historical publish workflows or restore registry tags without separate
 authorisation.
 
-## Stage 1 reconciliation
+## Historical full-image Actions artifacts
 
-PR #1 (`security/source-transport-hardening`) also edits
-`.github/workflows/docker.yml`. Its validation additions must be kept when
-the branches are reconciled:
+Before widening repository or Actions visibility, remove unexpired
+`release-candidate-*` artifacts that contain full image archives (~79 MiB).
+The inventory and deletion gate for the source-only v0.1.0 release are in
+[source-release-v0.1.0.md](source-release-v0.1.0.md). **Do not delete them
+without explicit approval.**
 
-- Validate `compose.manual.yaml` and `compose.manual.yaml` + `compose.build.yaml`
+Current validation uploads `release-audit-*` report bundles only (not image
+tarballs).
+
+## Stage 1 / validation checks retained
+
+The freeze only removes registry publication authority. Validation on `main`
+must continue to:
+
+- Validate `compose.yaml`, `compose.manual.yaml`, and
+  `compose.manual.yaml` + `compose.build.yaml`
 - Run `sh test-source.sh` against the built image
-- Pin Compose services to the built image via an override file instead of
-  retagging `latest` for the local DAV/ICS job
-
-This freeze only removes registry publication authority. It must not drop
-those Stage 1 checks, licence reporting, or publication-freeze tests during
-merge or rebase.
+- Pin Compose services to the built image via an override file
+- Upload audit reports and keep publication-freeze unit tests

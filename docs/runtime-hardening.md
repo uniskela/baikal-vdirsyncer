@@ -22,8 +22,10 @@ Approved post-Stage-2B main baseline for this remediation:
 - Manual mode: the one-shot `migrate` service (or
   `docker compose run --rm migrate`) performs the same writable-volume repair.
   Host bind-mounted files under `./secrets/` are **not** modified; make them
-  readable by UID `10001` yourself (for example `chown 10001:10001 secrets/*`
-  and `chmod 640 secrets/*`).
+  readable by UID `10001` yourself (for example `chmod 640 secrets/*` and
+  `sudo chown 10001:10001 secrets/*` when your login user cannot chown to
+  that UID). Rootless Docker or Docker Desktop may map UIDs differently—
+  ensure the container user can read the mounts.
 - If migration did not succeed, sync refuses to start (fail closed) rather than
   silently serving only stale feeds forever.
 - `read_only: true`, `cap_drop: [ALL]` and `no-new-privileges:true` remain in
