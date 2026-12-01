@@ -43,7 +43,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    permissions: ${{ inputs.publish_release && fromJSON('{"contents":"write","packages":"write"}') || fromJSON('{"contents":"read"}') }}
+    # Never touch inputs.* unless this is a reusable-workflow call; otherwise
+    # GitHub fails the workflow at parse/start time on push/PR events.
+    permissions: ${{ github.event_name == 'workflow_call' && inputs.publish_release && fromJSON('{"contents":"write","packages":"write"}') || fromJSON('{"contents":"read"}') }}
     outputs:
       revision: ${{ steps.source.outputs.revision }}
     steps:
