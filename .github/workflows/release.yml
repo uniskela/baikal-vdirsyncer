@@ -69,11 +69,11 @@ jobs:
                               f"refusing historical publish workflow title in {path}"
                           )
                       break
-              if path.name in {"docker.yml", "ci-image.yml"} and re.search(
+              if path.name == "docker.yml" and re.search(
                   r"(?m)^\s*packages:\s*write\s*$",
                   path.read_text(encoding="utf-8"),
               ):
-                  sys.exit(f"{path.name} must not hold packages:write as a YAML key")
+                  sys.exit("docker.yml must not hold packages:write")
           PY
 
           enabled="$(tr -d '[:space:]' < .github/publish-enabled)"

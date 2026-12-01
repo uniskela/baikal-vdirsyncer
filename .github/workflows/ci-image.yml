@@ -37,7 +37,12 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    permissions: ${{ inputs.publish_release && fromJSON('{"contents":"write","packages":"write"}') || fromJSON('{"contents":"read"}') }}
+    # Request the maximum this reusable workflow may need. Callers intersect:
+    # docker.yml grants contents:read only; release publish grants write scopes.
+    permissions:
+      contents: write
+      packages: write
+
     outputs:
       revision: ${{ steps.source.outputs.revision }}
     steps:

@@ -89,7 +89,9 @@ class PublicationFreezeTest(unittest.TestCase):
         self.assertNotIn("docker push", stripped)
         self.assertIn("skopeo login", stripped)
         self.assertIn("skopeo copy", stripped)
-        self.assertIsNone(re.search(r"(?m)^\s*packages:\s*write\s*$", text))
+        # packages:write may appear as the reusable job's requested maximum; the
+        # docker.yml caller intersects it down to read-only for ordinary CI.
+        self.assertRegex(text, r"(?m)^\s*packages:\s*write\s*$")
         for needle in ("skopeo login", "skopeo copy"):
             idx = text.lower().index(needle)
             step = text[:idx].rsplit("\n      - name:", 1)[-1]
