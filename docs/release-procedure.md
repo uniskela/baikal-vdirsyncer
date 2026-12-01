@@ -10,6 +10,15 @@ The `v0.1.0` tag is **source-only** at
 `7de1d823fa8fecf342e8871852726c0d7e20a11a`. Build `linux/amd64` locally from
 that tag. It was published before the gated GHCR workflow existed.
 
+## Dry-run (gate stays disabled)
+
+```bash
+gh workflow run "Release Image" --ref main
+```
+
+This runs the gate and read-only validation only. It must not push to GHCR or
+create a release while `.github/publish-enabled` is `false`.
+
 ## Publishing a later version (after activation)
 
 1. Land the change on `main` and wait for read-only validation to pass.
@@ -23,12 +32,12 @@ that tag. It was published before the gated GHCR workflow existed.
    git push origin v0.2.0
    ```
 
-5. The `Release Image` workflow builds, tests and audits the tag, pushes the
-   tested AMD64 image to GHCR (`v0.2.0`, `latest`, `sha-…`), and creates the
-   GitHub release with SBOM, notices and corresponding source.
+5. The release job refuses unresolved vulnerabilities, publishes compliance
+   assets first, then `skopeo copy`s the exact tested AMD64 image to GHCR
+   (`v0.2.0`, `latest`, `sha-…`).
 
-Do not tag historical pre-freeze commits. Do not re-run historical
-`Build and Publish Docker Image` jobs. See
+Do not tag historical pre-gate commits. Do not re-run historical publish
+workflow runs. Keep GHCR Actions write ACLs restricted. See
 [publication-status.md](publication-status.md).
 
 ## Local / GHCR install

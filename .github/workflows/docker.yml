@@ -1,13 +1,12 @@
 name: Build, Test and Audit Image
 
-# Validation only. This workflow builds the image, runs the test suite,
-# scans for secrets, vulnerabilities and licences, and uploads audit
-# reports. It never logs in to a registry and never pushes to any registry.
+# Builds, tests and audits the AMD64 image. Ordinary pushes, pull requests and
+# dry-run release calls stay read-only: audit reports only, never a public
+# image archive, never a registry push.
 #
-# Ordinary pushes and pull requests stay read-only. The optional
-# workflow_call path can retain the tested AMD64 image archive for the
-# gated release workflow; that still does not publish. See
-# docs/publication-status.md and .github/publish-enabled.
+# When called with publish_release=true (gated release workflow only), the
+# same job publishes compliance assets first, then copies the tested local
+# image to GHCR with skopeo. See docs/publication-status.md.
 
 on:
   push:
@@ -17,10 +16,14 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      upload_image_archive:
-        description: Retain the tested AMD64 image archive for a gated release job
+      publish_release:
+        description: Publish compliance assets then the tested image (gated release only)
         type: boolean
         default: false
+      release_tag:
+        description: Semver tag to publish when publish_release is true
+        type: string
+        default: ""
     outputs:
       revision:
         description: Full commit SHA that was built and audited
@@ -40,8 +43,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+    permissions: ${{ inputs.publish_release && fromJSON('{"contents":"write","packages":"write"}') || fromJSON('{"contents":"read"}') }}
     outputs:
       revision: ${{ steps.source.outputs.revision }}
     steps:
@@ -200,26 +202,120 @@ jobs:
           name: release-audit-${{ steps.source.outputs.revision }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
-      - name: Preserve the tested image archive for gated release
-        if: ${{ inputs.upload_image_archive }}
+      - name: Refuse publication when vulnerabilities remain
+        if: ${{ inputs.publish_release }}
+        env:
+          FINDINGS: ${{ runner.temp }}/bridge-audit/findings.json
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/bridge-release"
-          docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" \
-            -o "$RUNNER_TEMP/bridge-release/image.tar"
-          python3 scripts/oci_identity.py \
-            --image "$RUNNER_TEMP/bridge-release/image.tar" \
-            --json > "$RUNNER_TEMP/bridge-release/image-identity.json"
-          cp "$RUNNER_TEMP/bridge-audit/sbom.cdx.json" \
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          findings = json.loads(pathlib.Path(os.environ["FINDINGS"]).read_text(encoding="utf-8"))
+          vulns = []
+          for result in findings.get("Results") or []:
+              vulns.extend(result.get("Vulnerabilities") or [])
+          if vulns:
+              print(f"::error::{len(vulns)} unresolved vulnerability findings", file=sys.stderr)
+              for item in vulns[:20]:
+                  print(
+                      f"{item.get('VulnerabilityID')} {item.get('PkgName')} "
+                      f"{item.get('Severity')}",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+          print("No unresolved vulnerability findings")
+          PY
+      - name: Install skopeo
+        if: ${{ inputs.publish_release }}
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+      - name: Record tested image digest with skopeo
+        if: ${{ inputs.publish_release }}
+        id: image
+        run: |
+          set -eu
+          digest="$(skopeo inspect --format '{{.Digest}}' "docker-daemon:$IMAGE:sha-$SOURCE_REVISION")"
+          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Tested image digest $digest"
+      - name: Assemble corresponding source offer
+        if: ${{ inputs.publish_release }}
+        run: |
+          set -eu
+          sh scripts/assemble-corresponding-source.sh \
+            "${{ inputs.release_tag }}" \
+            "$RUNNER_TEMP/corresponding-source" \
+            "$IMAGE:sha-$SOURCE_REVISION"
+      - name: Publish compliance assets before the image
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          REVISION: ${{ steps.source.outputs.revision }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -eu
+          test -n "$TAG"
+          notes="$RUNNER_TEMP/release-notes.md"
+          auto="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$REVISION" --jq .body)"
+          {
+            printf '%s\n' "## Container image"
+            printf '%s\n' ""
+            printf '%s\n' "- Registry: \`$IMAGE\`"
+            printf '%s\n' "- Tags: \`$TAG\`, \`latest\`, \`sha-$REVISION\`"
+            printf '%s\n' "- Digest: \`$DIGEST\`"
+            printf '%s\n' "- Architecture: \`linux/amd64\`"
+            printf '%s\n' ""
+            printf '%s\n' "Compliance assets in this release are published before the image is pushed."
+            printf '%s\n' "Install with \`docker pull $IMAGE:$TAG\` (or \`:latest\`). See the README for Compose setup."
+            printf '%s\n' ""
+            printf '%s\n' "## Compliance assets"
+            printf '%s\n' ""
+            printf '%s\n' "- CycloneDX SBOM (\`sbom.cdx.json\`)"
+            printf '%s\n' "- Licence summary (\`licenses.json\`)"
+            printf '%s\n' "- \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`"
+            printf '%s\n' "- Corresponding source offer (\`*-corresponding-source.tar.gz\`)"
+            printf '%s\n' ""
+            printf '%s\n' "$auto"
+          } > "$notes"
+          bundle="$(echo "$RUNNER_TEMP/corresponding-source"/*-corresponding-source.tar.gz)"
+          test -f "$bundle"
+          gh release create "$TAG" \
+            --verify-tag \
+            --notes-file "$notes" \
+            "$RUNNER_TEMP/bridge-audit/sbom.cdx.json" \
             "$RUNNER_TEMP/bridge-audit/licenses.json" \
-            "$RUNNER_TEMP/bridge-audit/findings.json" \
-            "$RUNNER_TEMP/bridge-release/"
-          cat "$RUNNER_TEMP/bridge-release/image-identity.json"
-      - name: Upload tested image archive for gated release
-        if: ${{ inputs.upload_image_archive }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-image-${{ steps.source.outputs.revision }}
-          path: ${{ runner.temp }}/bridge-release/
-          if-no-files-found: error
-          retention-days: 5
+            LICENSE \
+            THIRD_PARTY_NOTICES.md \
+            "$bundle"
+          # Confirm the release assets are reachable before any registry write.
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'sbom.cdx.json'
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'THIRD_PARTY_NOTICES.md'
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'corresponding-source.tar.gz'
+      - name: Copy the exact tested image to GHCR
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          REVISION: ${{ steps.source.outputs.revision }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -eu
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          src="docker-daemon:$IMAGE:sha-$REVISION"
+          test "$(skopeo inspect --format '{{.Digest}}' "$src")" = "$DIGEST"
+          for tag in "$TAG" latest "sha-$REVISION"; do
+            skopeo copy "$src" "docker://$IMAGE:$tag"
+            remote="$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:$tag")"
+            if [ "$remote" != "$DIGEST" ]; then
+              echo "::error::registry digest $remote for $tag does not match tested $DIGEST"
+              exit 1
+            fi
+          done
