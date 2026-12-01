@@ -18,10 +18,10 @@ approves activation.
 | Manual `workflow_dispatch` of the build workflow | `Build, Test and Audit Image` | None |
 
 Ordinary validation enters through `docker.yml`, which calls reusable
-`ci-image.yml` with `publish_release: false`. That path holds `contents: read`
-only, does not upload image archives (public repos make Actions artifacts
-world-readable), and does not push to GHCR. It uploads audit reports
-(findings, SBOM, licence summary, image id, base digests) for review.
+`ci-image.yml` (read-only). That path does not upload image archives (public
+repos make Actions artifacts world-readable) and does not push to GHCR. It
+uploads audit reports (findings, SBOM, licence summary, image id, base
+digests) for review. Gated publication calls `ci-image-publish.yml` instead.
 
 ## Activation
 
