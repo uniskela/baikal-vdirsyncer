@@ -1,19 +1,11 @@
 name: CI Image
 
 # Reusable image build/test/audit job. Called from docker.yml (read-only) and
-# from release.yml (optional publish_release). See docs/publication-status.md.
+# from release.yml (validation only). See docs/publication-status.md.
 
 on:
   workflow_call:
     inputs:
-      publish_release:
-        description: Publish compliance assets then the tested image (gated release only)
-        type: boolean
-        default: false
-      release_tag:
-        description: Semver tag to publish when publish_release is true
-        type: string
-        default: ""
       source_ref:
         description: Git ref/SHA to check out and audit
         type: string
@@ -37,11 +29,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # Request the maximum this reusable workflow may need. Callers intersect:
-    # docker.yml grants contents:read only; release publish grants write scopes.
     permissions:
-      contents: write
-      packages: write
+      contents: read
 
     outputs:
       revision: ${{ steps.source.outputs.revision }}
@@ -201,120 +190,3 @@ jobs:
           name: release-audit-${{ steps.source.outputs.revision }}
           path: ${{ runner.temp }}/bridge-audit/
           if-no-files-found: error
-      - name: Refuse publication when vulnerabilities remain
-        if: ${{ inputs.publish_release }}
-        env:
-          FINDINGS: ${{ runner.temp }}/bridge-audit/findings.json
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          findings = json.loads(pathlib.Path(os.environ["FINDINGS"]).read_text(encoding="utf-8"))
-          vulns = []
-          for result in findings.get("Results") or []:
-              vulns.extend(result.get("Vulnerabilities") or [])
-          if vulns:
-              print(f"::error::{len(vulns)} unresolved vulnerability findings", file=sys.stderr)
-              for item in vulns[:20]:
-                  print(
-                      f"{item.get('VulnerabilityID')} {item.get('PkgName')} "
-                      f"{item.get('Severity')}",
-                      file=sys.stderr,
-                  )
-              sys.exit(1)
-          print("No unresolved vulnerability findings")
-          PY
-      - name: Install skopeo
-        if: ${{ inputs.publish_release }}
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq skopeo
-      - name: Record tested image digest with skopeo
-        if: ${{ inputs.publish_release }}
-        id: image
-        run: |
-          set -eu
-          digest="$(skopeo inspect --format '{{.Digest}}' "docker-daemon:$IMAGE:sha-$SOURCE_REVISION")"
-          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "Tested image digest $digest"
-      - name: Assemble corresponding source offer
-        if: ${{ inputs.publish_release }}
-        run: |
-          set -eu
-          sh scripts/assemble-corresponding-source.sh \
-            "${{ inputs.release_tag }}" \
-            "$RUNNER_TEMP/corresponding-source" \
-            "$IMAGE:sha-$SOURCE_REVISION"
-      - name: Publish compliance assets before the image
-        if: ${{ inputs.publish_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
-          REVISION: ${{ steps.source.outputs.revision }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          set -eu
-          test -n "$TAG"
-          notes="$RUNNER_TEMP/release-notes.md"
-          auto="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="$TAG" -f target_commitish="$REVISION" --jq .body)"
-          {
-            printf '%s\n' "## Container image"
-            printf '%s\n' ""
-            printf '%s\n' "- Registry: \`$IMAGE\`"
-            printf '%s\n' "- Tags: \`$TAG\`, \`latest\`, \`sha-$REVISION\`"
-            printf '%s\n' "- Digest: \`$DIGEST\`"
-            printf '%s\n' "- Architecture: \`linux/amd64\`"
-            printf '%s\n' ""
-            printf '%s\n' "Compliance assets in this release are published before the image is pushed."
-            printf '%s\n' "Install with \`docker pull $IMAGE:$TAG\` (or \`:latest\`). See the README for Compose setup."
-            printf '%s\n' ""
-            printf '%s\n' "## Compliance assets"
-            printf '%s\n' ""
-            printf '%s\n' "- CycloneDX SBOM (\`sbom.cdx.json\`)"
-            printf '%s\n' "- Licence summary (\`licenses.json\`)"
-            printf '%s\n' "- \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`"
-            printf '%s\n' "- Corresponding source offer (\`*-corresponding-source.tar.gz\`)"
-            printf '%s\n' ""
-            printf '%s\n' "$auto"
-          } > "$notes"
-          bundle="$(echo "$RUNNER_TEMP/corresponding-source"/*-corresponding-source.tar.gz)"
-          test -f "$bundle"
-          gh release create "$TAG" \
-            --verify-tag \
-            --notes-file "$notes" \
-            "$RUNNER_TEMP/bridge-audit/sbom.cdx.json" \
-            "$RUNNER_TEMP/bridge-audit/licenses.json" \
-            LICENSE \
-            THIRD_PARTY_NOTICES.md \
-            "$bundle"
-          # Confirm the release assets are reachable before any registry write.
-          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'sbom.cdx.json'
-          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'THIRD_PARTY_NOTICES.md'
-          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'corresponding-source.tar.gz'
-      - name: Copy the exact tested image to GHCR
-        if: ${{ inputs.publish_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
-          REVISION: ${{ steps.source.outputs.revision }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          set -eu
-          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          src="docker-daemon:$IMAGE:sha-$REVISION"
-          test "$(skopeo inspect --format '{{.Digest}}' "$src")" = "$DIGEST"
-          for tag in "$TAG" latest "sha-$REVISION"; do
-            skopeo copy "$src" "docker://$IMAGE:$tag"
-            remote="$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:$tag")"
-            if [ "$remote" != "$DIGEST" ]; then
-              echo "::error::registry digest $remote for $tag does not match tested $DIGEST"
-              exit 1
-            fi
-          done

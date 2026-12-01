@@ -23,7 +23,6 @@ jobs:
     name: Build, test and audit
     uses: ./.github/workflows/ci-image.yml
     with:
-      publish_release: false
       source_ref: ${{ github.event.pull_request.head.sha || github.sha }}
     permissions:
       contents: read
