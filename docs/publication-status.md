@@ -17,11 +17,11 @@ approves activation.
 | `workflow_dispatch` of `Release Image` | Gate + read-only validation dry-run | None |
 | Manual `workflow_dispatch` of the build workflow | `Build, Test and Audit Image` | None |
 
-The validation path holds `contents: read` only. It does not grant
-`packages: write` on ordinary runs, does not upload image archives (public
-repos make Actions artifacts world-readable), and does not push to GHCR.
-It uploads audit reports (findings, SBOM, licence summary, image id, base
-digests) for review.
+Ordinary validation enters through `docker.yml`, which calls reusable
+`ci-image.yml` with `publish_release: false`. That path holds `contents: read`
+only, does not upload image archives (public repos make Actions artifacts
+world-readable), and does not push to GHCR. It uploads audit reports
+(findings, SBOM, licence summary, image id, base digests) for review.
 
 ## Activation
 

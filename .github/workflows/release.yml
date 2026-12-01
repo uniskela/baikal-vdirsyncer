@@ -21,9 +21,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  IMAGE: ghcr.io/uniskela/baikal-vdirsyncer
-
 jobs:
   gate:
     name: Publication gate
@@ -72,11 +69,11 @@ jobs:
                               f"refusing historical publish workflow title in {path}"
                           )
                       break
-              if path.name == "docker.yml" and re.search(
+              if path.name in {"docker.yml", "ci-image.yml"} and re.search(
                   r"(?m)^\s*packages:\s*write\s*$",
                   path.read_text(encoding="utf-8"),
               ):
-                  sys.exit("validation workflow must not hold packages:write")
+                  sys.exit(f"{path.name} must not hold packages:write as a YAML key")
           PY
 
           enabled="$(tr -d '[:space:]' < .github/publish-enabled)"
@@ -87,8 +84,6 @@ jobs:
               exit 1
               ;;
           esac
-          # Dry-run dispatch never publishes even if the file was flipped locally
-          # on an unpushed tree; require a real semver tag for enablement.
           if [ "$enabled" = "true" ] && [ "$tag" != "dry-run" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
             echo "Publication gate is ON for $tag"
@@ -101,7 +96,9 @@ jobs:
     name: Build, test and audit (no publication)
     needs: gate
     if: needs.gate.outputs.enabled != 'true'
-    uses: ./.github/workflows/docker.yml
+    uses: ./.github/workflows/ci-image.yml
+    with:
+      publish_release: false
     permissions:
       contents: read
 
@@ -109,7 +106,7 @@ jobs:
     name: Publish tested image after compliance assets
     needs: gate
     if: needs.gate.outputs.enabled == 'true'
-    uses: ./.github/workflows/docker.yml
+    uses: ./.github/workflows/ci-image.yml
     with:
       publish_release: true
       release_tag: ${{ needs.gate.outputs.tag }}
