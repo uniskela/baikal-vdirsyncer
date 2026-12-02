@@ -1,0 +1,427 @@
+name: CI Image Publish
+
+# Reusable image build/test/audit job. Called only from the gated release publish job. See docs/publication-status.md.
+
+on:
+  workflow_call:
+    inputs:
+      publish_release:
+        description: Must be true; kept so publish steps stay explicitly gated
+        type: boolean
+        default: true
+      release_tag:
+        description: Semver tag to publish when publish_release is true
+        type: string
+        default: ""
+      source_ref:
+        description: Git ref/SHA to check out and audit
+        type: string
+        default: ""
+    outputs:
+      revision:
+        description: Full commit SHA that was built and audited
+        value: ${{ jobs.build.outputs.revision }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/uniskela/baikal-vdirsyncer
+  TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # Maintainer-controlled environment: configure required reviewers and a
+    # tag filter matching v*.*.* before enabling .github/publish-enabled.
+    # Must live on this job — reusable-workflow callers cannot set environment.
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}
+      - name: Record the audited source revision
+        id: source
+        run: |
+          revision="$(git rev-parse HEAD)"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_REVISION=$revision" >> "$GITHUB_ENV"
+      - name: Scan Git history for secrets
+        run: |
+          docker run --rm --network none \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --redact --no-banner --log-opts="--all" /repo
+      - name: Run unit tests
+        run: python3 -m unittest -v
+      - name: Validate Compose
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.manual.yaml config --quiet
+          docker compose -f compose.manual.yaml -f compose.build.yaml config --quiet
+      - name: Build image
+        run: |
+          mkdir -p "$RUNNER_TEMP/bridge-audit"
+          docker buildx build --load --metadata-file "$RUNNER_TEMP/bridge-audit/build-metadata.json" \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${SOURCE_REVISION}" \
+            --tag "$IMAGE:sha-$SOURCE_REVISION" .
+      - name: Smoke-test automatic Baikal provisioning
+        run: |
+          docker run --rm --entrypoint /opt/bridge-venv/bin/python "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/easy.py setup
+      - name: Test automatic and manual sync against synthetic CalDAV
+        run: sh test-source.sh "$IMAGE:sha-$SOURCE_REVISION"
+      - name: Test nested baseline-volume migration
+        run: |
+          set -eu
+          # Realistic root-owned nested sync-state (mirror/*.items) + feeds + obsolete password.
+          docker run --rm --user 0 --entrypoint /bin/sh \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" -c '
+              set -eu
+              mkdir -p /sync-state/mirror /feeds
+              printf "baseline-items\n" > /sync-state/mirror/calendar-abc.items
+              printf "old\n" > /feeds/legacy.ics
+              printf "obsolete-secret\n" > /sync-state/.icloud-app-password
+              chown -R 0:0 /sync-state /feeds
+              chmod 700 /sync-state /sync-state/mirror
+              chmod 600 /sync-state/mirror/calendar-abc.items /sync-state/.icloud-app-password
+            '
+          docker run --rm --user 0 --entrypoint /opt/bridge-venv/bin/python \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/easy.py migrate
+          docker run --rm --user 10001:10001 --entrypoint /bin/sh \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state:ro" -v "$RUNNER_TEMP/mig-feeds:/feeds:ro" \
+            "$IMAGE:sha-$SOURCE_REVISION" -c '
+              set -eu
+              test "$(stat -c %u /sync-state/mirror/calendar-abc.items)" = "10001"
+              test "$(cat /sync-state/mirror/calendar-abc.items)" = "baseline-items"
+              test ! -e /sync-state/.icloud-app-password
+              test "$(stat -c %u /feeds)" = "10001"
+            '
+          # Manual migrate entrypoint path
+          docker run --rm --user 0 --entrypoint /opt/bridge-venv/bin/python \
+            -v "$RUNNER_TEMP/mig-sync:/sync-state" -v "$RUNNER_TEMP/mig-feeds:/feeds" \
+            "$IMAGE:sha-$SOURCE_REVISION" /opt/bridge/bridge.py migrate
+      - name: Test local DAV and token-protected ICS end to end
+        run: |
+          set -eu
+          override="$RUNNER_TEMP/bridge-ci.yaml"
+          {
+            printf 'services:\n'
+            for service in setup baikal sync feed; do
+              printf '  %s:\n    image: %s\n' "$service" "$IMAGE:sha-$SOURCE_REVISION"
+            done
+          } > "$override"
+          compose() { docker compose -f compose.yaml -f "$override" "$@"; }
+          trap 'compose logs feed baikal || true; compose down -v --remove-orphans' EXIT
+          compose up -d --pull never baikal feed
+          sleep 2
+          # With init:true, PID 1 is docker-init; the feed worker must be uid 10001.
+          feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
+          test "$feed_uid" = "10001"
+          # Host-published feed port must be reachable (feed_net must not be internal).
+          python3 - <<'PY'
+          import urllib.error, urllib.request
+          try:
+              urllib.request.urlopen("http://127.0.0.1:8090/", timeout=3)
+          except urllib.error.HTTPError:
+              pass  # any HTTP response means the port is published
+          except Exception as exc:
+              raise SystemExit(f"feed port 8090 not reachable from host: {exc}") from exc
+          PY
+          compose run --rm --no-deps --pull never -v "$PWD/test_local_integration.py:/tmp/test_local_integration.py:ro" --entrypoint /opt/bridge-venv/bin/python -e PYTHONPATH=/opt/bridge sync /tmp/test_local_integration.py seed
+          CI_FEED_TOKEN="$(compose exec -T --user 10001 feed cat /feed-secrets/feed-token)"
+          export CI_FEED_TOKEN
+          python3 test_local_integration.py verify
+          unset CI_FEED_TOKEN
+          # Upgrade path: root-owned feeds volume remains readable; recreate feed and re-check drop.
+          # Use setup (root, no cap_drop). sync drops ALL capabilities, so chown fails even as uid 0.
+          compose run --rm --no-deps --entrypoint /bin/sh setup -c 'chown -R 0:0 /feeds && chmod -R a+rX /feeds'
+          compose up -d --pull never --force-recreate feed
+          sleep 2
+          feed_uid="$(compose exec -T feed sh -c 'pid=$(pgrep -f "easy.py feed" | head -n1); awk "/^Uid:/{print \$2; exit}" /proc/$pid/status')"
+          test "$feed_uid" = "10001"
+          CI_FEED_TOKEN="$(compose exec -T --user 10001 feed cat /feed-secrets/feed-token)"
+          export CI_FEED_TOKEN
+          python3 test_local_integration.py verify
+          unset CI_FEED_TOKEN
+      - name: Verify vdirsyncer
+        run: |
+          docker run --rm --entrypoint /opt/bridge-venv/bin/vdirsyncer \
+            "$IMAGE:sha-$SOURCE_REVISION" --version
+      - name: Verify installed dependency copies
+        run: |
+          docker run --rm --network none -i --entrypoint /bin/sh "$IMAGE:sha-$SOURCE_REVISION" \
+            -es < scripts/check-runtime-dependencies.sh > "$RUNNER_TEMP/bridge-audit/runtime-dependencies.txt"
+      - name: Generate image audit reports
+        run: |
+          set -eu
+          audit="$RUNNER_TEMP/bridge-audit"
+          cache="$RUNNER_TEMP/trivy-cache"
+          mkdir -p "$cache"
+          docker image inspect "$IMAGE:sha-$SOURCE_REVISION" --format '{{.Id}}' > "$audit/image-id.txt"
+          docker image inspect "$IMAGE:sha-$SOURCE_REVISION" --format '{{json .RootFS.Layers}}' > "$audit/layer-diffids.json"
+          python3 -c 'import json,re,pathlib; refs=re.findall(r"(?m)^FROM (?:--platform=\S+ )?(\S+@sha256:[a-f0-9]{64}) ",pathlib.Path("Dockerfile").read_text()); assert len(refs)==2; print(json.dumps(refs))' > "$audit/base-digests.json"
+          printf '%s\n' "$TRIVY" > "$audit/trivy-image.txt"
+          sha256sum Dockerfile build/* bridge.py easy.py dav_transport.py runtime_security.py vdirsyncer-0.21.0.patch > "$audit/build-inputs.sha256"
+          docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" -o "$RUNNER_TEMP/bridge-image.tar"
+          tar -xOf "$RUNNER_TEMP/bridge-image.tar" manifest.json > "$audit/docker-save-manifest.json"
+          # Config digest from the saved amd64 image (survives recompression). Image
+          # ID may be an OCI index digest when attestations are present.
+          jq -er '.[0].Config | split("/")[-1] | rtrimstr(".json") | "sha256:" + .' \
+            "$audit/docker-save-manifest.json" > "$audit/config-digest.txt"
+          scan() {
+            docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
+              -v "$audit:/out" -v "$cache:/cache" "$TRIVY" --cache-dir /cache "$@"
+          }
+          scan image --input /image.tar --scanners vuln,license --format json --output /out/findings.json --exit-code 0
+          scan image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
+          cp "$cache/db/metadata.json" "$audit/trivy-db.json"
+          (cd "$cache/db" && sha256sum trivy.db) > "$audit/trivy-db.sha256"
+          expected="$(tr -d '[:space:]' < "$audit/config-digest.txt")"
+          jq -e --arg config "$expected" --slurpfile layers "$audit/layer-diffids.json" \
+            '.Metadata.ImageID == $config and .Metadata.DiffIDs == $layers[0]' "$audit/findings.json"
+          rm "$RUNNER_TEMP/bridge-image.tar"
+          python3 scripts/summarise-licenses.py \
+            "$RUNNER_TEMP/bridge-audit/findings.json" \
+            "$RUNNER_TEMP/bridge-audit/licenses.json"
+      - name: Upload image audit reports for manual review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-audit-${{ steps.source.outputs.revision }}
+          path: ${{ runner.temp }}/bridge-audit/
+          if-no-files-found: error
+      - name: Refuse publication when vulnerabilities remain
+        if: ${{ inputs.publish_release }}
+        env:
+          FINDINGS: ${{ runner.temp }}/bridge-audit/findings.json
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          findings = json.loads(pathlib.Path(os.environ["FINDINGS"]).read_text(encoding="utf-8"))
+          vulns = []
+          for result in findings.get("Results") or []:
+              vulns.extend(result.get("Vulnerabilities") or [])
+          if vulns:
+              print(f"::error::{len(vulns)} unresolved vulnerability findings", file=sys.stderr)
+              for item in vulns[:20]:
+                  print(
+                      f"{item.get('VulnerabilityID')} {item.get('PkgName')} "
+                      f"{item.get('Severity')}",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+          print("No unresolved vulnerability findings")
+          PY
+      - name: Install skopeo
+        if: ${{ inputs.publish_release }}
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+      - name: Record tested image config digest
+        if: ${{ inputs.publish_release }}
+        id: image
+        run: |
+          set -eu
+          # Config digest from docker save survives layer recompression and is
+          # stable even when the local image ID is an OCI index digest.
+          # Never inspect or copy via the skopeo daemon socket transport.
+          config="$(tr -d '[:space:]' < "$RUNNER_TEMP/bridge-audit/config-digest.txt")"
+          printf '%s\n' "$config" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "config_digest=$config" >> "$GITHUB_OUTPUT"
+          echo "Tested image config digest $config"
+      - name: Assemble corresponding source offer
+        if: ${{ inputs.publish_release }}
+        run: |
+          set -eu
+          sh scripts/assemble-corresponding-source.sh \
+            "${{ inputs.release_tag }}" \
+            "$RUNNER_TEMP/corresponding-source" \
+            "$IMAGE:sha-$SOURCE_REVISION"
+      - name: Publish compliance assets before the image
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          REVISION: ${{ steps.source.outputs.revision }}
+          CONFIG_DIGEST: ${{ steps.image.outputs.config_digest }}
+        run: |
+          set -eu
+          test -n "$TAG"
+          notes="$RUNNER_TEMP/release-notes.md"
+          auto="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$REVISION" --jq .body)"
+          {
+            printf '%s\n' "## Container image"
+            printf '%s\n' ""
+            printf '%s\n' "- Registry: \`$IMAGE\`"
+            printf '%s\n' "- Tags: \`$TAG\`, \`latest\`, \`sha-$REVISION\`"
+            printf '%s\n' "- Tested config digest: \`$CONFIG_DIGEST\`"
+            printf '%s\n' "- Registry manifest digest: recorded after a successful push"
+            printf '%s\n' "- Architecture: \`linux/amd64\`"
+            printf '%s\n' ""
+            printf '%s\n' "Compliance assets in this release are published before the image is pushed."
+            printf '%s\n' "Install with \`docker pull $IMAGE:$TAG\` (or \`:latest\`). See the README for Compose setup."
+            printf '%s\n' ""
+            printf '%s\n' "## Compliance assets"
+            printf '%s\n' ""
+            printf '%s\n' "- CycloneDX SBOM (\`sbom.cdx.json\`)"
+            printf '%s\n' "- Licence summary (\`licenses.json\`)"
+            printf '%s\n' "- \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`"
+            printf '%s\n' "- Corresponding source offer (\`*-corresponding-source.tar.gz\`)"
+            printf '%s\n' ""
+            printf '%s\n' "$auto"
+          } > "$notes"
+          bundle="$(echo "$RUNNER_TEMP/corresponding-source"/*-corresponding-source.tar.gz)"
+          test -f "$bundle"
+          assets=(
+            "$RUNNER_TEMP/bridge-audit/sbom.cdx.json"
+            "$RUNNER_TEMP/bridge-audit/licenses.json"
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            "$bundle"
+          )
+          # Idempotent: retries after a mid-flight failure must not die on create.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" \
+              --verify-tag \
+              --notes-file "$notes" \
+              "${assets[@]}"
+          fi
+          # Confirm the release assets are reachable before any registry write.
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'sbom.cdx.json'
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'THIRD_PARTY_NOTICES.md'
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -F 'corresponding-source.tar.gz'
+      - name: Promote the exact tested image to GHCR
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          REVISION: ${{ steps.source.outputs.revision }}
+          CONFIG_DIGEST: ${{ steps.image.outputs.config_digest }}
+        run: |
+          set -eu
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          # Push once via the Docker CLI (not the skopeo daemon socket transport).
+          docker push "$IMAGE:sha-$REVISION"
+
+          resolve_amd64_manifest() {
+            ref="$1"
+            raw="$(skopeo inspect --raw "$ref")"
+            media="$(printf '%s' "$raw" | jq -er '.mediaType // empty')"
+            case "$media" in
+              *image.index*|*manifest.list*)
+                printf '%s' "$raw" | jq -er '
+                  .manifests[]
+                  | select(
+                      .platform.os == "linux"
+                      and .platform.architecture == "amd64"
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest'
+                ;;
+              *)
+                skopeo inspect --format '{{.Digest}}' "$ref"
+                ;;
+            esac
+          }
+
+          remote_config_from_ref() {
+            ref="$1"
+            raw="$(skopeo inspect --raw "$ref")"
+            media="$(printf '%s' "$raw" | jq -er '.mediaType // empty')"
+            case "$media" in
+              *image.index*|*manifest.list*)
+                child="$(printf '%s' "$raw" | jq -er '
+                  .manifests[]
+                  | select(
+                      .platform.os == "linux"
+                      and .platform.architecture == "amd64"
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest')"
+                skopeo inspect --raw "docker://$IMAGE@$child" | jq -er '.config.digest'
+                ;;
+              *)
+                printf '%s' "$raw" | jq -er '.config.digest'
+                ;;
+            esac
+          }
+
+          remote_config="$(remote_config_from_ref "docker://$IMAGE:sha-$REVISION")"
+          if [ "$remote_config" != "$CONFIG_DIGEST" ]; then
+            echo "::error::remote config $remote_config does not match tested $CONFIG_DIGEST"
+            exit 1
+          fi
+
+          # Promote the linux/amd64 image manifest (not an attestation index).
+          digest="$(resolve_amd64_manifest "docker://$IMAGE:sha-$REVISION")"
+          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "Promoting amd64 manifest $digest"
+
+          # Digest-preserving promotion keeps every public tag byte-identical.
+          for tag in "$TAG" latest; do
+            skopeo copy "docker://$IMAGE@$digest" "docker://$IMAGE:$tag"
+            remote="$(resolve_amd64_manifest "docker://$IMAGE:$tag")"
+            if [ "$remote" != "$digest" ]; then
+              echo "::error::registry digest $remote for $tag does not match $digest"
+              exit 1
+            fi
+            tag_config="$(remote_config_from_ref "docker://$IMAGE:$tag")"
+            if [ "$tag_config" != "$CONFIG_DIGEST" ]; then
+              echo "::error::config digest for $tag is $tag_config, expected $CONFIG_DIGEST"
+              exit 1
+            fi
+          done
+          # Keep sha- pointing at the same amd64 manifest for retries/inspection.
+          skopeo copy "docker://$IMAGE@$digest" "docker://$IMAGE:sha-$REVISION"
+          test "$(resolve_amd64_manifest "docker://$IMAGE:sha-$REVISION")" = "$digest"
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          auto="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$REVISION" --jq .body)"
+          {
+            printf '%s\n' "## Container image"
+            printf '%s\n' ""
+            printf '%s\n' "- Registry: \`$IMAGE\`"
+            printf '%s\n' "- Tags: \`$TAG\`, \`latest\`, \`sha-$REVISION\`"
+            printf '%s\n' "- Tested config digest: \`$CONFIG_DIGEST\`"
+            printf '%s\n' "- Registry manifest digest: \`$digest\`"
+            printf '%s\n' "- Architecture: \`linux/amd64\`"
+            printf '%s\n' ""
+            printf '%s\n' "Compliance assets in this release were published before the image was pushed."
+            printf '%s\n' "Install with \`docker pull $IMAGE:$TAG\` (or \`:latest\`). See the README for Compose setup."
+            printf '%s\n' ""
+            printf '%s\n' "## Compliance assets"
+            printf '%s\n' ""
+            printf '%s\n' "- CycloneDX SBOM (\`sbom.cdx.json\`)"
+            printf '%s\n' "- Licence summary (\`licenses.json\`)"
+            printf '%s\n' "- \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`"
+            printf '%s\n' "- Corresponding source offer (\`*-corresponding-source.tar.gz\`)"
+            printf '%s\n' ""
+            printf '%s\n' "$auto"
+          } > "$notes"
+          gh release edit "$TAG" --notes-file "$notes"
+          echo "Published $IMAGE@$digest (config $CONFIG_DIGEST)"

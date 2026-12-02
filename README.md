@@ -6,7 +6,7 @@
 
 Subscribe to your Apple calendars from applications that accept ICS URLs without enabling public iCloud calendar sharing. Designed for trusted home networks, self-hosted dashboards and applications such as [PhoneBox](https://github.com/ersinkoc/phonebox).
 
-> **v0.1.0 source release.** Install by building the image locally from this repository. Prebuilt GHCR images are not part of this release (publication remains frozen). Supported architecture: **linux/amd64** only. See [docs/source-release-v0.1.0.md](docs/source-release-v0.1.0.md).
+> **linux/amd64 only.** `v0.1.0` is source-only. Automated GHCR publication is prepared but **disabled** until the maintainer enables [`.github/publish-enabled`](.github/publish-enabled). Prefer a published GHCR tag when one exists; otherwise build locally. See [docs/publication-status.md](docs/publication-status.md).
 
 ## Features
 
@@ -30,9 +30,9 @@ flowchart LR
 
 The Compose stack includes a one-time setup service and three long-running services: Baïkal, sync worker and feed server. All use the same Linux AMD64 container image.
 
-## Quick start (local build)
+## Quick start
 
-Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted **AMD64** host, outbound HTTPS to iCloud, and a checkout of this repository. No GHCR login is required.
+Requirements: Docker Engine or Docker Desktop in Linux-container mode, Docker Compose v2, a trusted **AMD64** host, and outbound HTTPS to iCloud.
 
 ### 1. Create an Apple app-specific password
 
@@ -40,20 +40,26 @@ Sign in at [account.apple.com](https://account.apple.com/) and select **Sign-In 
 
 For stronger isolation, consider a separate Apple Account with view-only shares of only the calendars you want to replicate.
 
-### 2. Check out the source and build the image
+### 2. Get the image
+
+**From GHCR** (when a published release exists):
+
+```bash
+docker pull ghcr.io/uniskela/baikal-vdirsyncer:v0.2.0   # or another released tag / :latest
+```
+
+Public pulls do not need `docker login`. Check [Releases](https://github.com/uniskela/baikal-vdirsyncer/releases) for digests and compliance assets (SBOM, notices, corresponding source).
+
+**Local build** (required for `v0.1.0`, and whenever no GHCR image is published yet):
 
 ```bash
 git clone https://github.com/uniskela/baikal-vdirsyncer.git
 cd baikal-vdirsyncer
-git checkout v0.1.0   # annotated tag on the final merged source tip (includes release docs)
+git checkout v0.1.0
 docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
 ```
 
-Until the tag exists, check out the merge commit on `main` that includes the
-source-release documentation (runtime baseline `45ec640` plus those docs). Do
-not build only `45ec640` if you want the published v0.1.0 documentation set.
-
-Compose references `ghcr.io/uniskela/baikal-vdirsyncer:latest`. Tagging the locally built image with that name avoids any registry pull.
+Compose references `ghcr.io/uniskela/baikal-vdirsyncer:latest`. Tag a pulled version as `:latest` or edit the Compose image reference to match the tag you installed.
 
 ### 3. Configure credentials and Compose
 
@@ -194,13 +200,20 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and further precautio
 | Events appear stale | Check the last successful sync message and the client's refresh interval. |
 | Apple account changed | Create a fresh deployment with separate volumes; account changes are intentionally refused on an existing replica. |
 
-### Update from source (v0.1.0)
+### Updates
 
-There is no published GHCR image for this release. Update by rebuilding from a reviewed commit:
+When using GHCR:
+
+```bash
+docker pull ghcr.io/uniskela/baikal-vdirsyncer:latest   # or a pinned vX.Y.Z
+docker compose up -d --force-recreate
+```
+
+When building from source:
 
 ```bash
 git fetch origin
-git checkout v0.1.0   # or a newer reviewed tag / main tip that includes release docs
+git checkout v0.1.0   # or a newer reviewed tag
 docker build --platform linux/amd64 -t ghcr.io/uniskela/baikal-vdirsyncer:latest .
 docker compose up -d --pull never --force-recreate
 ```
@@ -216,7 +229,7 @@ python -m unittest -v
 docker compose config --quiet
 ```
 
-The GitHub Actions workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning. It does **not** push images (publication freeze). Synthetic CalDAV tests exercise automatic and manual replication. To run them against a locally built image, use `sh test-source.sh IMAGE_TAG`. Live iCloud interoperability and broader platform compatibility still require verification.
+The validation workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning without pushing images. Semantic-version tags run the same checks through the gated release workflow; GHCR push stays off until `.github/publish-enabled` is `true`. Synthetic CalDAV tests exercise automatic and manual replication (`sh test-source.sh IMAGE_TAG`). Live iCloud interoperability of the hardened runtime remains pending.
 
 The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
 
@@ -229,4 +242,4 @@ This project integrates independently maintained software:
 - [vdirsyncer](https://github.com/pimutils/vdirsyncer) 0.21.0 — CalDAV synchronization (BSD-3-Clause).
 - [sabre/dav](https://github.com/sabre-io/dav) — DAV server and ICS export support.
 
-The original bridge code and documentation are licensed under [MIT](LICENSE). Upstream software remains subject to its respective licence terms. See [third-party notices and distribution requirements](THIRD_PARTY_NOTICES.md). **Prebuilt public container redistribution is not part of v0.1.0**; build locally from source. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.
+The original bridge code and documentation are licensed under [MIT](LICENSE). Upstream software remains subject to its respective licence terms. See [third-party notices and distribution requirements](THIRD_PARTY_NOTICES.md). `v0.1.0` has no prebuilt image; later tags may publish to GHCR only after the publication gate is enabled. This is an independent project, not affiliated with Apple, Baïkal, vdirsyncer or PhoneBox.

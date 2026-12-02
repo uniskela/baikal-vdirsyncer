@@ -1,0 +1,121 @@
+name: Release Image
+
+# Tag-triggered release path. Ordinary commits and pull requests never reach
+# this workflow. Publication stays off until `.github/publish-enabled`
+# contains exactly `true` after redistribution requirements are satisfied
+# and the maintainer approves activation. See docs/publication-status.md.
+#
+# workflow_dispatch runs the same gate + read-only validation dry-run and
+# never publishes (the publish job still requires the gate file).
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Publication gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Evaluate publication gate and refuse historical publish trees
+        id: check
+        run: |
+          set -eu
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="dry-run"
+          else
+            tag="${GITHUB_REF_NAME}"
+            if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::refusing non-semver tag $tag"
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          # Construct the historical workflow title without embedding it as one
+          # literal in this file (which would make the gate match itself).
+          forbidden_title = "Build and " + "Publish Docker Image"
+          for path in sorted(Path(".github/workflows").glob("*.yml")):
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  if line.startswith("name:"):
+                      name = line.split(":", 1)[1].strip().strip("'\"")
+                      if name == forbidden_title:
+                          sys.exit(
+                              f"refusing historical publish workflow title in {path}"
+                          )
+                      break
+              if path.name == "docker.yml" and re.search(
+                  r"(?m)^\s*packages:\s*write\s*$",
+                  path.read_text(encoding="utf-8"),
+              ):
+                  sys.exit("docker.yml must not hold packages:write")
+          PY
+
+          # Releases may only publish commits already on origin/main.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::refusing release: $GITHUB_SHA is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "Commit $GITHUB_SHA is on origin/main"
+
+          enabled="$(tr -d '[:space:]' < .github/publish-enabled)"
+          case "$enabled" in
+            true|false) ;;
+            *)
+              echo "::error::.github/publish-enabled must be exactly true or false"
+              exit 1
+              ;;
+          esac
+          if [ "$enabled" = "true" ] && [ "$tag" != "dry-run" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Publication gate is ON for $tag"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Publication gate is OFF (publish-enabled=$enabled, tag=$tag). Validation only."
+          fi
+
+  validate:
+    name: Build, test and audit (no publication)
+    needs: gate
+    if: needs.gate.outputs.enabled != 'true'
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: Publish tested image after compliance assets
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    uses: ./.github/workflows/ci-image-publish.yml
+    with:
+      publish_release: true
+      release_tag: ${{ needs.gate.outputs.tag }}
+    permissions:
+      contents: write
+      packages: write
