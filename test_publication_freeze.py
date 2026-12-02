@@ -92,11 +92,24 @@ class PublicationFreezeTest(unittest.TestCase):
         text = (WORKFLOWS / "ci-image-publish.yml").read_text(encoding="utf-8")
         self.assertIn("skopeo login", text.lower())
         self.assertIn("skopeo copy", text.lower())
+        self.assertIn("docker push", text.lower())
+        self.assertNotRegex(text, r"docker-daemon:")
+        self.assertNotIn("containers/storage", text.lower())
         self.assertRegex(text, r"(?m)^\s*packages:\s*write\s*$")
-        for needle in ("skopeo login", "skopeo copy"):
+        for needle in ("skopeo login", "skopeo copy", "docker push"):
             idx = text.lower().index(needle)
             step = text[:idx].rsplit("\n      - name:", 1)[-1]
             self.assertIn("if: ${{ inputs.publish_release }}", step)
+
+    def test_publish_uses_config_digest_and_registry_promotion(self):
+        text = (WORKFLOWS / "ci-image-publish.yml").read_text(encoding="utf-8")
+        self.assertIn("Record tested image config digest", text)
+        self.assertIn("config_digest", text)
+        self.assertIn("config-digest.txt", text)
+        self.assertIn('skopeo copy "docker://$IMAGE@$digest"', text)
+        self.assertIn("gh release upload", text)
+        self.assertIn("--clobber", text)
+        self.assertIn("remote_config_from_ref", text)
 
     def test_release_workflow_is_tag_triggered_and_gated(self):
         text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
@@ -106,6 +119,8 @@ class PublicationFreezeTest(unittest.TestCase):
         self.assertIn("publish-enabled", text)
         self.assertIn("ci-image.yml", text)
         self.assertIn("ci-image-publish.yml", text)
+        self.assertIn("merge-base --is-ancestor", text)
+        self.assertIn("environment: release", stripped)
         self.assertIn('forbidden_title = "Build and " + "Publish Docker Image"', text)
         self.assertNotIn("Build and Publish Docker Image", text)
         workflow_header = stripped.split("jobs:", 1)[0]
@@ -119,10 +134,30 @@ class PublicationFreezeTest(unittest.TestCase):
     def test_release_publishes_compliance_assets_before_image(self):
         text = (WORKFLOWS / "ci-image-publish.yml").read_text(encoding="utf-8")
         compliance = text.index("Publish compliance assets before the image")
-        push = text.index("Copy the exact tested image to GHCR")
+        push = text.index("Promote the exact tested image to GHCR")
         self.assertLess(compliance, push)
         self.assertIn("Refuse publication when vulnerabilities remain", text)
         self.assertIn("skopeo inspect", text)
+        self.assertIn(".config.digest", text)
+
+    def test_notices_and_assembler_cover_aiostream_and_apk_commits(self):
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        assembler = (ROOT / "scripts" / "assemble-corresponding-source.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("aiostream", notices)
+        self.assertIn("GPL-3.0-or-later", notices)
+        self.assertIn("aiostream-0.7.2-py3-none-any.whl", assembler)
+        self.assertIn('pkg.get("c"', assembler)
+        self.assertIn("*::http://*", assembler)
+        self.assertIn("SUM_BY_FILE", assembler)
+        self.assertIn("missing local source file", assembler)
+        rehearse = (ROOT / "scripts" / "rehearse-publication.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("registry:2", rehearse)
+        self.assertIn("127.0.0.1", rehearse)
+        self.assertNotIn("ghcr.io", rehearse.split("SKOPEO_IMAGE", 1)[0])
 
     def test_no_historical_publish_workflow_title_on_tip(self):
         forbidden = "Build and " + "Publish Docker Image"

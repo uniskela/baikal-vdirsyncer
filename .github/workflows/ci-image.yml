@@ -165,6 +165,8 @@ jobs:
           sha256sum Dockerfile build/* bridge.py easy.py dav_transport.py runtime_security.py vdirsyncer-0.21.0.patch > "$audit/build-inputs.sha256"
           docker save --platform linux/amd64 "$IMAGE:sha-$SOURCE_REVISION" -o "$RUNNER_TEMP/bridge-image.tar"
           tar -xOf "$RUNNER_TEMP/bridge-image.tar" manifest.json > "$audit/docker-save-manifest.json"
+          jq -er '.[0].Config | split("/")[-1] | rtrimstr(".json") | "sha256:" + .' \
+            "$audit/docker-save-manifest.json" > "$audit/config-digest.txt"
           scan() {
             docker run --rm -v "$RUNNER_TEMP/bridge-image.tar:/image.tar:ro" \
               -v "$audit:/out" -v "$cache:/cache" "$TRIVY" --cache-dir /cache "$@"
@@ -173,7 +175,7 @@ jobs:
           scan image --input /image.tar --format cyclonedx --output /out/sbom.cdx.json
           cp "$cache/db/metadata.json" "$audit/trivy-db.json"
           (cd "$cache/db" && sha256sum trivy.db) > "$audit/trivy-db.sha256"
-          expected="$(jq -er '.[0].Config | split("/")[-1] | rtrimstr(".json") | "sha256:" + .' "$audit/docker-save-manifest.json")"
+          expected="$(tr -d '[:space:]' < "$audit/config-digest.txt")"
           jq -e --arg config "$expected" --slurpfile layers "$audit/layer-diffids.json" \
             '.Metadata.ImageID == $config and .Metadata.DiffIDs == $layers[0]' "$audit/findings.json"
           rm "$RUNNER_TEMP/bridge-image.tar"

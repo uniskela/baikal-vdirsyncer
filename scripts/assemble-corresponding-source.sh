@@ -3,10 +3,10 @@
 #
 # Usage: assemble-corresponding-source.sh <tag> <output-dir> [runtime-image-ref]
 #
-# Includes rebuild inputs, pinned upstream archives, Alpine aports 3.24-stable,
-# and upstream source tarballs for every GPL/LGPL/AGPL apk origin installed in
-# the base and (optional) runtime images. Locks/digests alone are insufficient.
-# See THIRD_PARTY_NOTICES.md.
+# Includes rebuild inputs, pinned upstream archives, per-installed-package
+# Alpine aports commits (base and runtime kept separate when versions differ),
+# and upstream source tarballs for every GPL/LGPL/AGPL apk origin. Locks and
+# tip-of-branch aports alone are insufficient. See THIRD_PARTY_NOTICES.md.
 
 set -eu
 
@@ -38,6 +38,7 @@ for path in \
   scripts/check-runtime-dependencies.sh \
   scripts/summarise-licenses.py \
   scripts/oci_identity.py \
+  scripts/rehearse-publication.sh \
   docs/dependency-hardening.md \
   docs/publication-status.md
 do
@@ -127,10 +128,20 @@ fetch(
     None,
     "docker-baikal-4016d223.tar.gz",
 )
-aports_archive = fetch(
-    "https://gitlab.alpinelinux.org/alpine/aports/-/archive/3.24-stable/aports-3.24-stable.tar.gz",
-    None,
-    "aports-3.24-stable.tar.gz",
+
+# aiostream is GPL-3.0-or-later; ship the exact hashed wheel from the lock.
+aiostream_lock = (root / "build" / "python-runtime.lock").read_text(encoding="utf-8")
+aiostream_match = re.search(
+    r"^aiostream @ (https://\S+/aiostream-0\.7\.2-py3-none-any\.whl) --hash=sha256:([0-9a-f]{64})$",
+    aiostream_lock,
+    re.MULTILINE,
+)
+if not aiostream_match:
+    raise SystemExit("aiostream 0.7.2 wheel pin missing from build/python-runtime.lock")
+fetch(
+    aiostream_match.group(1),
+    "sha256:" + aiostream_match.group(2),
+    "aiostream-0.7.2-py3-none-any.whl",
 )
 
 
@@ -164,28 +175,20 @@ def docker_cat(image: str, path: str) -> str:
     ).stdout
 
 
-images: list[str] = []
-if base_image:
-    print(f"pull base {base_image}", flush=True)
-    subprocess.run(["docker", "pull", "--platform", "linux/amd64", base_image], check=True)
-    images.append(base_image)
-if runtime_image:
-    images.append(runtime_image)
+def apkbuild_version(text: str) -> str:
+    values: dict[str, str] = {}
+    for key in ("epoch", "pkgver", "pkgrel"):
+        match = re.search(rf"(?m)^{key}=([^\n#]+)", text)
+        if match:
+            values[key] = match.group(1).strip().strip("'\"")
+    if "pkgver" not in values or "pkgrel" not in values:
+        raise SystemExit("APKBUILD missing pkgver/pkgrel")
+    version = f"{values['pkgver']}-r{values['pkgrel']}"
+    epoch = values.get("epoch")
+    if epoch and epoch != "0":
+        version = f"{epoch}:{version}"
+    return version
 
-copyleft_origins: dict[str, dict[str, str]] = {}
-for image in images:
-    installed = docker_cat(image, "/lib/apk/db/installed")
-    for pkg in parse_apk_db(installed):
-        license_field = pkg.get("L", "")
-        origin = pkg.get("o") or pkg.get("P", "")
-        if origin and license_is_copyleft(license_field):
-            copyleft_origins[origin] = {
-                "package": pkg.get("P", origin),
-                "version": pkg.get("V", ""),
-                "license": license_field,
-                "origin": origin,
-                "image": image,
-            }
 
 FETCH_HELPER = r'''
 set -eu
@@ -205,7 +208,6 @@ mkdir -p "$srcdir" "$pkgdir" "$builddir"
 option() { return 1; }
 add_shebang_path() { :; }
 default_prepare() { :; }
-# APKBUILDs reference optional abuild variables; relax nounset while sourcing.
 set +u
 # shellcheck disable=SC1090
 . "$APKBUILD"
@@ -214,13 +216,14 @@ if ! declare -p source >/dev/null 2>&1; then
   echo "APKBUILD has no source= for $APKBUILD" >&2
   exit 1
 fi
-# Normalise string or array forms used across aports.
 if [[ "$(declare -p source 2>/dev/null)" == "declare -a"* ]]; then
   items=("${source[@]}")
 else
   # shellcheck disable=SC2206
   items=($source)
 fi
+
+declare -A SUM_BY_FILE=()
 if declare -p sha512sums >/dev/null 2>&1; then
   if [[ "$(declare -p sha512sums 2>/dev/null)" == "declare -a"* ]]; then
     sums=("${sha512sums[@]}")
@@ -228,35 +231,70 @@ if declare -p sha512sums >/dev/null 2>&1; then
     # shellcheck disable=SC2206
     sums=($sha512sums)
   fi
-else
-  sums=()
+  if (( ${#sums[@]} % 2 != 0 )); then
+    echo "sha512sums is not checksum/filename pairs for $APKBUILD" >&2
+    exit 1
+  fi
+  i=0
+  while [ "$i" -lt "${#sums[@]}" ]; do
+    SUM_BY_FILE["${sums[$((i + 1))]}"]="${sums[$i]}"
+    i=$((i + 2))
+  done
 fi
+
 count=0
-i=0
-while [ "$i" -lt "${#items[@]}" ]; do
-  item="${items[$i]}"
-  sum="${sums[$i]-}"
-  i=$((i + 1))
+remote_expected=0
+remote_fetched=0
+for item in "${items[@]}"; do
+  file=""
+  url=""
   case "$item" in
+    *::http://*|*::https://*|*::ftp://*)
+      file="${item%%::*}"
+      url="${item#*::}"
+      ;;
     http://*|https://*|ftp://*)
-      file=$(basename "$item")
-      echo "fetch-origin $item" >&2
-      wget -q -O "$file" "$item"
-      if [ -n "$sum" ]; then
-        echo "$sum  $file" | sha512sum -c - >&2
-      fi
-      printf '%s\t%s\t%s\n' "$item" "$file" "$sum"
-      count=$((count + 1))
+      url="$item"
+      file="$(basename "$item")"
       ;;
     *)
-      if [ -f "$APKDIR/$item" ]; then
-        cp "$APKDIR/$item" "./$item"
-        printf '%s\t%s\t%s\n' "aports:$item" "$item" "-"
-        count=$((count + 1))
-      fi
+      file="$item"
       ;;
   esac
+
+  if [ -n "$url" ]; then
+    remote_expected=$((remote_expected + 1))
+    echo "fetch-origin $url -> $file" >&2
+    wget -q -O "$file" "$url"
+    remote_fetched=$((remote_fetched + 1))
+    sum="${SUM_BY_FILE[$file]-}"
+    if [ -z "$sum" ]; then
+      echo "missing sha512sums entry for remote source $file" >&2
+      exit 1
+    fi
+    echo "$sum  $file" | sha512sum -c - >&2
+    printf '%s\t%s\t%s\n' "$url" "$file" "$sum"
+    count=$((count + 1))
+    continue
+  fi
+
+  if [ ! -f "$APKDIR/$file" ]; then
+    echo "missing local source file $file for $APKBUILD" >&2
+    exit 1
+  fi
+  cp "$APKDIR/$file" "./$file"
+  sum="${SUM_BY_FILE[$file]-}"
+  if [ -n "$sum" ]; then
+    echo "$sum  $file" | sha512sum -c - >&2
+  fi
+  printf '%s\t%s\t%s\n' "aports:$file" "$file" "${sum:--}"
+  count=$((count + 1))
 done
+
+if [ "$remote_expected" -ne "$remote_fetched" ]; then
+  echo "remote source fetch incomplete for $APKBUILD" >&2
+  exit 1
+fi
 if [ "$count" -eq 0 ]; then
   echo "no source entries fetched for $APKBUILD" >&2
   exit 1
@@ -273,37 +311,114 @@ def find_apkbuild(aports_root: pathlib.Path, origin: str) -> pathlib.Path | None
     return matches[0] if matches else None
 
 
+images: list[tuple[str, str]] = []
+if base_image:
+    print(f"pull base {base_image}", flush=True)
+    subprocess.run(["docker", "pull", "--platform", "linux/amd64", base_image], check=True)
+    images.append(("inherited", base_image))
+if runtime_image:
+    images.append(("runtime", runtime_image))
+
+# Key by origin+version so inherited and runtime copies stay distinct when they differ.
+copyleft_entries: dict[tuple[str, str], dict] = {}
+for role, image in images:
+    installed = docker_cat(image, "/lib/apk/db/installed")
+    for pkg in parse_apk_db(installed):
+        license_field = pkg.get("L", "")
+        origin = pkg.get("o") or pkg.get("P", "")
+        version = pkg.get("V", "")
+        commit = pkg.get("c", "")
+        if not origin or not license_is_copyleft(license_field):
+            continue
+        if not version:
+            raise SystemExit(f"copyleft package {origin} in {role} lacks V:")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise SystemExit(
+                f"copyleft package {origin}={version} in {role} lacks aports commit c:"
+            )
+        key = (origin, version)
+        existing = copyleft_entries.get(key)
+        if existing is None:
+            copyleft_entries[key] = {
+                "package": pkg.get("P", origin),
+                "version": version,
+                "license": license_field,
+                "origin": origin,
+                "commit": commit,
+                "roles": [role],
+                "images": [image],
+            }
+            continue
+        if existing["commit"] != commit:
+            raise SystemExit(
+                f"conflicting aports commits for {origin}={version}: "
+                f"{existing['commit']} vs {commit}"
+            )
+        if role not in existing["roles"]:
+            existing["roles"].append(role)
+        if image not in existing["images"]:
+            existing["images"].append(image)
+
+if not copyleft_entries:
+    raise SystemExit("no copyleft packages discovered; refusing incomplete source offer")
+
+aports_cache: dict[str, pathlib.Path] = {}
+helper_path: pathlib.Path | None = None
+
 with tempfile.TemporaryDirectory() as tmp:
     tmp_path = pathlib.Path(tmp)
-    with tarfile.open(aports_archive, "r:gz") as archive:
-        archive.extractall(tmp_path, filter="data")
-    extracted = next(p for p in tmp_path.iterdir() if p.is_dir())
-    helper = tmp_path / "fetch-apkbuild-sources.sh"
-    helper.write_text(FETCH_HELPER, encoding="utf-8")
+    helper_path = tmp_path / "fetch-apkbuild-sources.sh"
+    helper_path.write_text(FETCH_HELPER, encoding="utf-8")
 
-    for origin, meta in sorted(copyleft_origins.items()):
-        apkbuild = find_apkbuild(extracted, origin)
+    for (origin, version), meta in sorted(copyleft_entries.items()):
+        commit = meta["commit"]
+        if commit not in aports_cache:
+            archive = fetch(
+                f"https://gitlab.alpinelinux.org/alpine/aports/-/archive/{commit}/aports-{commit}.tar.gz",
+                None,
+                f"aports-commits/aports-{commit}.tar.gz",
+            )
+            extract_root = tmp_path / f"aports-{commit}"
+            extract_root.mkdir()
+            with tarfile.open(archive, "r:gz") as tar:
+                tar.extractall(extract_root, filter="data")
+            extracted = next(p for p in extract_root.iterdir() if p.is_dir())
+            aports_cache[commit] = extracted
+
+        aports_root = aports_cache[commit]
+        apkbuild = find_apkbuild(aports_root, origin)
         if apkbuild is None:
-            raise SystemExit(f"missing APKBUILD for copyleft origin {origin}")
-        # Keep the aports package directory (APKBUILD + patches) in the offer.
-        packagedir = upstream / "alpine-gpl" / origin / "aports"
+            raise SystemExit(
+                f"missing APKBUILD for copyleft origin {origin} at commit {commit}"
+            )
+        recipe_version = apkbuild_version(apkbuild.read_text(encoding="utf-8"))
+        if recipe_version != version:
+            raise SystemExit(
+                f"APKBUILD version {recipe_version} != installed {version} "
+                f"for {origin} at {commit}"
+            )
+
+        slot = f"{origin}-{version}"
+        packagedir = upstream / "alpine-gpl" / slot / "aports"
         if packagedir.exists():
             shutil.rmtree(packagedir)
         shutil.copytree(apkbuild.parent, packagedir)
-        outdir = upstream / "alpine-gpl" / origin / "sources"
+        outdir = upstream / "alpine-gpl" / slot / "sources"
         if outdir.exists():
             shutil.rmtree(outdir)
         outdir.mkdir(parents=True)
         try:
             listed = subprocess.run(
-                ["bash", str(helper), str(apkbuild), str(outdir)],
+                ["bash", str(helper_path), str(apkbuild), str(outdir)],
                 check=True,
                 capture_output=True,
                 text=True,
             ).stdout.splitlines()
         except subprocess.CalledProcessError as exc:
             sys.stderr.write(exc.stderr or "")
-            raise SystemExit(f"failed fetching sources for {origin}") from exc
+            raise SystemExit(
+                f"failed fetching sources for {origin}={version} at {commit}"
+            ) from exc
         files = []
         for line in listed:
             line = line.rstrip("\n")
@@ -315,15 +430,17 @@ with tempfile.TemporaryDirectory() as tmp:
             url, filename, digest = parts
             files.append({"url": url, "file": filename, "sha512": digest})
         if not files:
-            raise SystemExit(f"no sources recorded for {origin}")
+            raise SystemExit(f"no sources recorded for {origin}={version}")
         gpl_records.append(
             {
                 "origin": origin,
                 "license": meta["license"],
                 "package": meta["package"],
-                "version": meta["version"],
-                "aports_path": f"upstream/alpine-gpl/{origin}/aports",
-                "sources_path": f"upstream/alpine-gpl/{origin}/sources",
+                "version": version,
+                "aports_commit": commit,
+                "roles": meta["roles"],
+                "aports_path": f"upstream/alpine-gpl/{slot}/aports",
+                "sources_path": f"upstream/alpine-gpl/{slot}/sources",
                 "files": files,
             }
         )
@@ -343,8 +460,6 @@ for line in apk_lock.read_text(encoding="utf-8").splitlines():
         }
     )
 
-if not copyleft_origins:
-    raise SystemExit("no copyleft packages discovered; refusing incomplete source offer")
 if not gpl_records:
     raise SystemExit("no GPL corresponding source fetched; refusing incomplete source offer")
 
@@ -356,13 +471,22 @@ manifest = {
     "inherited_layers": {
         "summary": (
             "The runtime image inherits the digest-pinned bfren/baikal base layers. "
-            "This offer includes Alpine aports 3.24-stable plus upstream source "
-            "tarballs for every GPL/LGPL/AGPL apk origin in the base and runtime images."
+            "This offer includes the exact aports commit recorded on each installed "
+            "copyleft apk (base and runtime kept separate when versions differ) plus "
+            "fetched upstream sources for every GPL/LGPL/AGPL origin."
         ),
         "base_image": base_image or None,
         "bfren_source": "https://github.com/bfren/docker-baikal/tree/4016d223faf3a808f003a21923268e181e7dc868",
-        "aports": "upstream/aports-3.24-stable.tar.gz",
-        "copyleft_origins": sorted(copyleft_origins),
+        "aports_strategy": "per-installed-package c: commit from /lib/apk/db/installed",
+        "copyleft_entries": [
+            {
+                "origin": origin,
+                "version": version,
+                "roles": meta["roles"],
+                "commit": meta["commit"],
+            }
+            for (origin, version), meta in sorted(copyleft_entries.items())
+        ],
     },
     "fetched_upstream": sources,
     "copyleft_packages": gpl_records,
@@ -370,6 +494,14 @@ manifest = {
     "python_locks": [
         "project/build/python-runtime.lock",
         "project/build/python-x86_64.lock",
+    ],
+    "python_copyleft": [
+        {
+            "name": "aiostream",
+            "version": "0.7.2",
+            "license": "GPL-3.0-or-later",
+            "path": "upstream/aiostream-0.7.2-py3-none-any.whl",
+        }
     ],
     "composer": [
         "project/build/composer.json",
@@ -397,12 +529,14 @@ Corresponding source for inherited and runtime copyleft components includes:
 
 1. The exact base image digest in `MANIFEST.json`.
 2. Baïkal 0.13.0 and bfren/docker-baikal source archives under `upstream/`.
-3. Alpine `aports-3.24-stable` under `upstream/`.
-4. Per-origin APKBUILD directories and fetched upstream source tarballs under
-   `upstream/alpine-gpl/` for every GPL/LGPL/AGPL apk installed in the base
-   and runtime images.
+3. Per-installed-package Alpine aports commits (`c:` from apk db), with recipe
+   version checks against installed `V:`, under `upstream/aports-commits/` and
+   `upstream/alpine-gpl/`.
+4. Fetched upstream sources for every GPL/LGPL/AGPL apk, including `name::url`
+   entries verified by filename checksum.
+5. The pinned aiostream 0.7.2 wheel (GPL-3.0-or-later).
 
-Package locks and digests alone are not this offer.
+Package locks and tip-of-branch aports alone are not this offer.
 """,
     encoding="utf-8",
 )
@@ -410,7 +544,7 @@ Package locks and digests alone are not this offer.
     f"""# Corresponding source for baikal-vdirsyncer {tag}
 
 - `project/` — Dockerfile, locks, bridge sources, notices and rebuild helpers
-- `upstream/` — Baïkal, vdirsyncer, bfren, ADD archives, aports, GPL sources
+- `upstream/` — Baïkal, vdirsyncer, bfren, ADD archives, aports commits, GPL sources, aiostream
 - `MANIFEST.json` — digests, copyleft origins and inherited-layer inventory
 - `INHERITED_LAYERS.md` — inherited-layer redistribution note
 

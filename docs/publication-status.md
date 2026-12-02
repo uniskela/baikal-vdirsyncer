@@ -29,22 +29,33 @@ digests) for review. Gated publication calls `ci-image-publish.yml` instead.
    checklist remains accurate for the image about to ship.
 2. Keep GHCR package write restricted so historical workflow re-runs cannot
    push (package/registry ACL). **Preserve this historical restriction.**
-3. Change `.github/publish-enabled` from `false` to `true` in a reviewed
+3. Configure the GitHub Actions environment named `release` with maintainer
+   reviewers and a deployment rule that allows only `v*.*.*` tags (not open
+   branch deploys).
+4. Change `.github/publish-enabled` from `false` to `true` in a reviewed
    commit on `main`.
-4. Push a new annotated `vMAJOR.MINOR.PATCH` tag that points at that tip.
+5. Push a new annotated `vMAJOR.MINOR.PATCH` tag that points at that tip.
+   The gate refuses tags whose commit is not an ancestor of `origin/main`.
 
-Until step 3, tag pushes and release dry-runs only build, test and audit.
+Until step 4, tag pushes and release dry-runs only build, test and audit.
+
+Rehearse the full promotion path without public distribution:
+
+```bash
+sh scripts/rehearse-publication.sh
+```
 
 ## What publication does when enabled
 
 - Reuses the same build, test and security scan steps via `workflow_call`.
 - Fails closed on unresolved vulnerability findings.
 - Publishes SBOM, licence summary, notices and corresponding source on the
-  GitHub release **before** any registry write.
-- Copies the **exact tested** local `linux/amd64` image with `skopeo` to
-  `ghcr.io/uniskela/baikal-vdirsyncer` tags `$VERSION`, `latest` and
-  `sha-$GIT_SHA`, verifying the registry digest against `skopeo inspect` on
-  the local daemon image.
+  GitHub release **before** any registry write (create-or-upload is
+  idempotent for retries).
+- Pushes `sha-$GIT_SHA` with the Docker CLI, checks the remote **config
+  digest** against the tested image ID, then digest-preserves `$VERSION`
+  and `latest` with registry-to-registry `skopeo copy` (no
+  `docker-daemon:` transport).
 - Never uploads a full image archive as an Actions artifact.
 
 ## Preventing historical workflows from publishing

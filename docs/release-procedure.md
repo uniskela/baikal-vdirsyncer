@@ -24,21 +24,35 @@ create a release while `.github/publish-enabled` is `false`.
 1. Land the change on `main` and wait for read-only validation to pass.
 2. Confirm redistribution material in
    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) still matches the image.
-3. Ensure `.github/publish-enabled` is `true` on the commit you will tag.
-4. Create an annotated semver tag on that commit, for example:
+3. Confirm the `release` environment requires maintainer approval and allows
+   only `v*.*.*` tags.
+4. Ensure `.github/publish-enabled` is `true` on the commit you will tag.
+5. Create an annotated semver tag on that **main** commit, for example:
 
    ```bash
    git tag -a v0.2.0 -m "baikal-vdirsyncer v0.2.0"
    git push origin v0.2.0
    ```
 
-5. The release job refuses unresolved vulnerabilities, publishes compliance
-   assets first, then `skopeo copy`s the exact tested AMD64 image to GHCR
-   (`v0.2.0`, `latest`, `sha-…`).
+6. The release job refuses unresolved vulnerabilities, publishes compliance
+   assets first (idempotent on retry), pushes `sha-…` via Docker CLI, verifies
+   the remote config digest, then digest-preserves `v0.2.0` and `latest`.
 
-Do not tag historical pre-gate commits. Do not re-run historical publish
+Do not tag commits that are not on `main`. Do not re-run historical publish
 workflow runs. Keep GHCR Actions write ACLs restricted. See
 [publication-status.md](publication-status.md).
+
+## Disposable-registry rehearsal
+
+```bash
+sh scripts/rehearse-publication.sh
+# Or reuse a local image when disk is tight:
+# REHEARSE_IMAGE=baikal-vdirsyncer:stage2b sh scripts/rehearse-publication.sh
+```
+
+Builds (or reuses) the AMD64 image, pushes to a local `registry:2` on loopback,
+verifies config/manifest digests across tags, retries promotion, and assembles
+the corresponding-source bundle. It never touches GHCR.
 
 ## Local / GHCR install
 

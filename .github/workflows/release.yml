@@ -76,6 +76,14 @@ jobs:
                   sys.exit("docker.yml must not hold packages:write")
           PY
 
+          # Releases may only publish commits already on origin/main.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::refusing release: $GITHUB_SHA is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "Commit $GITHUB_SHA is on origin/main"
+
           enabled="$(tr -d '[:space:]' < .github/publish-enabled)"
           case "$enabled" in
             true|false) ;;
@@ -104,6 +112,9 @@ jobs:
     name: Publish tested image after compliance assets
     needs: gate
     if: needs.gate.outputs.enabled == 'true'
+    # Maintainer-controlled environment: configure required reviewers and a
+    # tag filter matching v*.*.* before enabling .github/publish-enabled.
+    environment: release
     uses: ./.github/workflows/ci-image-publish.yml
     with:
       publish_release: true
