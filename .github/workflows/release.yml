@@ -112,9 +112,6 @@ jobs:
     name: Publish tested image after compliance assets
     needs: gate
     if: needs.gate.outputs.enabled == 'true'
-    # Maintainer-controlled environment: configure required reviewers and a
-    # tag filter matching v*.*.* before enabling .github/publish-enabled.
-    environment: release
     uses: ./.github/workflows/ci-image-publish.yml
     with:
       publish_release: true

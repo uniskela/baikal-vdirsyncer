@@ -32,6 +32,10 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # Maintainer-controlled environment: configure required reviewers and a
+    # tag filter matching v*.*.* before enabling .github/publish-enabled.
+    # Must live on this job — reusable-workflow callers cannot set environment.
+    environment: release
     permissions:
       contents: write
       packages: write

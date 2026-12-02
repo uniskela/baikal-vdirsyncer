@@ -111,6 +111,16 @@ class PublicationFreezeTest(unittest.TestCase):
         self.assertIn("--clobber", text)
         self.assertIn("remote_config_from_ref", text)
 
+    def test_publish_job_uses_release_environment(self):
+        publish = _strip_yaml_comments(
+            (WORKFLOWS / "ci-image-publish.yml").read_text(encoding="utf-8")
+        )
+        release = _strip_yaml_comments(
+            (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        )
+        self.assertIn("environment: release", publish)
+        self.assertNotIn("environment: release", release)
+
     def test_release_workflow_is_tag_triggered_and_gated(self):
         text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         stripped = _strip_yaml_comments(text)
@@ -120,7 +130,7 @@ class PublicationFreezeTest(unittest.TestCase):
         self.assertIn("ci-image.yml", text)
         self.assertIn("ci-image-publish.yml", text)
         self.assertIn("merge-base --is-ancestor", text)
-        self.assertIn("environment: release", stripped)
+        self.assertNotIn("environment: release", stripped)
         self.assertIn('forbidden_title = "Build and " + "Publish Docker Image"', text)
         self.assertNotIn("Build and Publish Docker Image", text)
         workflow_header = stripped.split("jobs:", 1)[0]
