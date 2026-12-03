@@ -38,6 +38,7 @@ FROM baikal AS runtime
 USER root
 RUN --network=none --mount=type=bind,from=apk-inputs,source=/apks,target=/apks \
     apk --no-network --no-cache --repositories-file /dev/null add /apks/*.apk \
+    && ln -sf /command/s6-envdir /usr/bin/envdir \
     && rm -r /usr/lib/python3.14/ensurepip \
     && sed -i '\|/alpine/edge/|d' /etc/apk/repositories \
     && addgroup -g 10001 bridge \
@@ -63,7 +64,7 @@ COPY --from=python-deps /opt/bridge-venv /opt/bridge-venv
 COPY bridge.py easy.py dav_transport.py runtime_security.py vdirsyncer-0.21.0.patch /opt/bridge/
 RUN --network=none site=$(/opt/bridge-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
     && cd "$site" \
-    && busybox patch -p1 -i /opt/bridge/vdirsyncer-0.21.0.patch \
+    && patch -p1 -i /opt/bridge/vdirsyncer-0.21.0.patch \
     && cp /opt/bridge/dav_transport.py vdirsyncer/storage/bridge_transport.py \
     && /opt/bridge-venv/bin/python -IB /opt/bridge/bridge.py _vdir --version
 COPY LICENSE THIRD_PARTY_NOTICES.md /opt/bridge/licenses/
