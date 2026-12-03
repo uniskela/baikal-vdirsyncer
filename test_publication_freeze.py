@@ -48,8 +48,9 @@ class PublicationFreezeTest(unittest.TestCase):
         finally:
             PUBLISH_ENABLED.write_text(original, encoding="utf-8")
 
-    def test_publication_gate_remains_disabled_on_this_branch(self):
-        self.assertEqual(PUBLISH_ENABLED.read_text(encoding="utf-8").strip(), "false")
+    def test_publication_gate_is_enabled_for_release_activation(self):
+        # This branch intentionally activates publication for v0.1.1.
+        self.assertEqual(PUBLISH_ENABLED.read_text(encoding="utf-8").strip(), "true")
 
     def test_docker_entrypoint_is_read_only(self):
         text = _strip_yaml_comments((WORKFLOWS / "docker.yml").read_text(encoding="utf-8"))
