@@ -38,6 +38,7 @@ FROM baikal AS runtime
 USER root
 RUN --network=none --mount=type=bind,from=apk-inputs,source=/apks,target=/apks \
     apk --no-network --no-cache --repositories-file /dev/null add /apks/*.apk \
+    && ln -sf /command/s6-envdir /usr/bin/envdir \
     && rm -r /usr/lib/python3.14/ensurepip \
     && sed -i '\|/alpine/edge/|d' /etc/apk/repositories \
     && addgroup -g 10001 bridge \
