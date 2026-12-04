@@ -231,6 +231,20 @@ docker compose config --quiet
 
 The validation workflow runs unit tests, validates Compose, builds the container, and smoke-tests automatic provisioning without pushing images. Semantic-version tags run the same checks through the gated release workflow; GHCR push stays off until `.github/publish-enabled` is `true`. Synthetic CalDAV tests exercise automatic and manual replication (`sh test-source.sh IMAGE_TAG`). Live iCloud interoperability of the hardened runtime remains pending.
 
+### Tagging a release
+
+With publication enabled and `main` clean and synced to `origin/main`, create the next annotated semver tag (this triggers `Release Image` and the existing `release` environment approval):
+
+```bash
+sh scripts/release.sh --dry-run patch    # preview next patch
+sh scripts/release.sh patch              # vX.Y.Z+1
+sh scripts/release.sh minor              # vX.Y+1.0
+sh scripts/release.sh major              # vX+1.0.0
+sh scripts/release.sh 0.2.0              # explicit version
+```
+
+The helper fetches remote tags, refuses existing tags and downgrades, checks `.github/publish-enabled`, asks for confirmation, pushes the tag, and prints the Actions URL for deployment approval. It does not change workflows or security gates. See [docs/release-procedure.md](docs/release-procedure.md).
+
 The original manual setup is available in [docs/manual-setup.md](docs/manual-setup.md) for advanced users. It is separate from the automatic deployment and is not required for normal use.
 
 ## Credits and licensing
