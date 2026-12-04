@@ -27,8 +27,9 @@ die() {
   exit 1
 }
 
+# Canonical SemVer core only: no leading zeros (0 is allowed; 01 is not).
 is_semver() {
-  printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+  printf '%s' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 }
 
 normalize_version() {
@@ -94,18 +95,21 @@ remote_sha="$(git rev-parse origin/main)"
 gate="$(tr -d '[:space:]' < .github/publish-enabled)"
 [ "$gate" = "true" ] || die ".github/publish-enabled must be exactly true (found '$gate')"
 
+# Prefer remote tags so stale/unpublished local tags cannot inflate the baseline.
 latest="$(
-  git tag -l 'v*.*.*' |
-    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
+  git ls-remote --tags origin 'refs/tags/v*.*.*' |
+    awk '{print $2}' |
+    sed -e 's#^refs/tags/##' -e 's/\^{}$//' |
+    grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' |
     sed 's/^v//' |
-    sort -V |
+    sort -u -V |
     tail -n 1 || true
 )"
 if [ -z "$latest" ]; then
   latest="0.0.0"
   echo "No remote semver tags found; treating baseline as 0.0.0"
 else
-  echo "Latest semantic version: v${latest}"
+  echo "Latest remote semantic version: v${latest}"
 fi
 
 case "$BUMP" in
@@ -144,8 +148,8 @@ fi
 
 version_gt "$next" "$latest" || die "refusing ${tag}: must be greater than latest v${latest}"
 
-short_sha="$(git rev-parse --short=12 HEAD)"
-subject="$(git log -1 --format='%s' HEAD)"
+short_sha="$(git rev-parse --short=12 "$local_sha")"
+subject="$(git log -1 --format='%s' "$local_sha")"
 
 echo
 echo "Proposed release"
@@ -156,7 +160,7 @@ echo "  gate:   publish-enabled=${gate}"
 echo
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "dry-run: would create annotated tag ${tag} and push to origin"
+  echo "dry-run: would create annotated tag ${tag} on ${local_sha} and push to origin"
   echo "dry-run: release workflow would wait for the release environment approval"
   exit 0
 fi
@@ -175,7 +179,14 @@ case "$answer" in
     ;;
 esac
 
-git tag -a "$tag" -m "baikal-vdirsyncer ${tag}"
+# Recheck origin/main after confirmation so a concurrent push cannot race the tag.
+echo "Rechecking origin/main before tagging..."
+git fetch origin main
+remote_sha="$(git rev-parse origin/main)"
+[ "$(git rev-parse HEAD)" = "$local_sha" ] || die "HEAD moved during confirmation (expected $local_sha)"
+[ "$local_sha" = "$remote_sha" ] || die "origin/main moved during confirmation (local $local_sha, origin/main $remote_sha)"
+
+git tag -a "$tag" -m "baikal-vdirsyncer ${tag}" "$local_sha"
 git push origin "refs/tags/${tag}"
 
 echo "Pushed ${tag}."
